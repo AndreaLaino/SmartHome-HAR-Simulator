@@ -164,6 +164,10 @@ def ensure_data() -> Path:
 def validate_session(session: dict) -> dict:
     if not isinstance(session, dict) or session.get("schema_version") != 1:
         raise ValueError("Unsupported HAR session schema")
+    if "frame_encoding" in session:
+        from har.session_codec import unpack_session
+
+        return validate_session(unpack_session(session))
     safe_identifier(session.get("session_id"))
     validate_house_config({
         "house_id": session.get("house_id"),
@@ -226,14 +230,19 @@ def validate_session(session: dict) -> dict:
     return session
 
 
-def save_session(session: dict) -> Path:
-    validate_session(session)
+def save_session(session: dict, *, compact=False) -> Path:
+    session = validate_session(session)
     path = ensure_data() / "sessions" / f"{session['session_id']}.json"
     # Register first: failures leave the previous session and live recording intact.
     register_activity_names(list(dict.fromkeys(
         label for frame in session["frames"] for label in (frame.get("labels") or [])
     )))
-    atomic_json(path, session)
+    if compact:
+        from har.session_codec import pack_session
+
+        atomic_json(path, pack_session(session))
+    else:
+        atomic_json(path, session)
     return path
 
 

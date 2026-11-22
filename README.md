@@ -112,6 +112,23 @@ manually into `har_data/` after this import do not add names automatically;
 use **Add activity** for any additional names.
 **Train & models…** opens the existing training tab.
 
+For an experimental text-to-routine workflow, open **Scenario > Generate daily
+routine…**. Gemini proposes a small editable JSON plan; a local virtual generator
+produces a synthetic HAR session for the loaded house. **Local example (no API)**
+works without credentials. Generated sessions use lossless frame deltas to avoid
+repeating unchanged scene data and are expanded when loaded for training.
+**Generate model & try on map** automatically creates nine varied source runs
+and their virtual sensor readings, asks for a model name, trains RF + Gradient
+Boosting, then activates the comparison and starts Manual mode. No prior
+recordings or manual preparation of sensor examples are required. Each run
+includes an explicit absence control; unspecified routine gaps stay unlabelled.
+Training uses this generated batch and preserves older recordings.
+**Train saved source sessions & try on map** uses existing recordings.
+Disable the automatic-training option to save data only; target sessions never
+start training. The avatar remains under manual control.
+See [the Italian routine generator guide](docs/routine_generator_it.md) for setup,
+supported actions, and experimental limits.
+
 The panel starts with 12 activity labels: cooking, eating, relaxing, sleeping,
 working, cleaning, laundry, washing dishes, using the bathroom, showering,
 leaving home, and returning home. **No activity (idle)** is a separate option.

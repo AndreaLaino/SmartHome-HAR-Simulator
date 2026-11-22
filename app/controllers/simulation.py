@@ -320,6 +320,9 @@ def exit_app(ctx: AppContext):
     ):
         if not _finish_har_recording(ctx):
             return
+        routine = getattr(ctx, "_routine_generator_window", None)
+        if routine is not None:
+            routine.close()
         try:
             from app.preferences import capture_view_preferences, save_preferences
 

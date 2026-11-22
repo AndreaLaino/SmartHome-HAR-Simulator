@@ -503,6 +503,15 @@ def build_home_ui(ctx: AppContext):
         label="Learned activity recognition…",
         command=lambda: ctx.window.after_idle(learned_recognition),
     )
+    def routine_generator():
+        from app.ui.routine_generator import open_routine_generator
+
+        open_routine_generator(ctx)
+
+    scenario_menu.add_command(
+        label="Generate daily routine…",
+        command=lambda: ctx.window.after_idle(routine_generator),
+    )
 
     # Settings menu (personal preferences, independent from scenario files)
     settings_menu = Menu(menu_bar, tearoff=0)

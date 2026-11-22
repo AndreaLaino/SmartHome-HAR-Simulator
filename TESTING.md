@@ -52,6 +52,7 @@ python -m unittest discover -s tests -p test_cloud_import.py -v
 | Graph data, interaction logging, replay and export | `test_graph_data.py`, `test_session_logging.py`, `test_automatic_replay.py` |
 | Cloud import and optional LLM processing | `test_cloud_import.py`, `test_llm_smartmeter.py`, `test_cycle_pipeline.py` |
 | Actual Tk widgets | `test_tk_smoke.py`, `test_learned_har_ui.py` (opt-in) |
+| Daily routines, Gemini boundary, virtual observations, compact sessions, automatic training/activation and Manual recognition | `test_routines.py`, `test_tk_smoke.py` (GUI opt-in) |
 
 ## Real Tk smoke tests
 

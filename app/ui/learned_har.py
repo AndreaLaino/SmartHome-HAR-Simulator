@@ -206,7 +206,7 @@ def format_evaluation(report: dict) -> str:
 
 
 class LearnedHARWindow:
-    def __init__(self, ctx):
+    def __init__(self, ctx, *, sessions=None, models=None):
         from har import catalogue, storage
 
         self.ctx = ctx
@@ -249,7 +249,7 @@ class LearnedHARWindow:
         self._build_recording()
         self._build_training()
         self.refresh_objects()
-        self.refresh_data()
+        self.refresh_data(sessions=sessions, models=models)
         apply_theme_tree(self.window, "light")
         self._poll_job = self.window.after(500, self._poll)
 
@@ -672,7 +672,7 @@ class LearnedHARWindow:
                 results.put((None, str(error)))
         threading.Thread(target=work, name="learned-har-experiment", daemon=True).start()
 
-    def train(self):
+    def train(self, *, on_trained=None, source_session_ids=None):
         if self._busy:
             raise ValueError("An experiment is already running.")
         source_id = self.source_houses.get(self.source.get())
@@ -689,15 +689,23 @@ class LearnedHARWindow:
                                      existing_names=self.model_names.values())
         if chosen_name is None:
             self.status.set("Training cancelled.")
-            return
+            return False
         chosen_name = validate_model_name(chosen_name, self.model_names.values())
         storage = self.storage
+        selected_sources = None if source_session_ids is None else frozenset(source_session_ids)
 
         def job():
             from har.learning import train_comparison, evaluate_model
             sessions = storage.list_sessions()
             validate_model_name(chosen_name, model_display_names(storage.list_models(), sessions).values())
-            model = train_comparison(sessions, source_id, window_seconds=seconds, seed=42)
+            training_sessions = sessions
+            if selected_sources is not None:
+                training_sessions = [session for session in sessions
+                                     if session["session_id"] in selected_sources
+                                     and session["house_id"] == source_id and session["partition"] == "source"]
+                if {session["session_id"] for session in training_sessions} != selected_sources:
+                    raise ValueError("Some generated source examples are no longer available. Generate the model again.")
+            model = train_comparison(training_sessions, source_id, window_seconds=seconds, seed=42)
             model["source_house_label"] = source_label
             model["display_name"] = chosen_name
             storage.save_model(model)
@@ -727,7 +735,10 @@ class LearnedHARWindow:
                 prefix += "Source hold-out:\n" + format_evaluation(source_report) + "\n\nTarget evaluation:\n"
             self._set_report(prefix + format_evaluation(report) + f"\n\nReport: {path}")
             self.status.set("Training completed. Target labels were used only to evaluate the saved source model.")
+            if on_trained is not None:
+                on_trained(model)
         self._run_worker(job, success)
+        return True
 
     def evaluate_selected(self):
         model_id = self.model_choices.get(self.model.get())
@@ -807,11 +818,15 @@ class LearnedHARWindow:
         self.window.destroy()
 
 
-def open_learned_har(ctx):
+def open_learned_har(ctx, *, sessions=None, models=None):
     existing = getattr(ctx, "_learned_har_window", None)
     if existing is not None and existing.window.winfo_exists():
+        if sessions is not None or models is not None:
+            if existing._busy:
+                raise ValueError("Wait for the running training/evaluation before starting another experiment.")
+            existing.refresh_data(sessions=sessions, models=models)
         existing.window.lift()
         return existing
-    window = LearnedHARWindow(ctx)
+    window = LearnedHARWindow(ctx, sessions=sessions, models=models)
     ctx._learned_har_window = window
     return window
