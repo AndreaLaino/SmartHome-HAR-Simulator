@@ -152,6 +152,7 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIsInstance(self.ctx.canvas, tk.Canvas)
         self.assertIsInstance(self.ctx.timer_frame, tk.Frame)
         self.assertIsInstance(self.ctx.scenario_menu, tk.Menu)
+        self.assertIsInstance(self.ctx.training_menu, tk.Menu)
         self.assertEqual(self.ctx.simulation_menu.entrycget("Manual", "state"), "normal")
         self.assertTrue(self.ctx.canvas.bind("<Button-1>"))
         original_frame, original_canvas = self.ctx.home_frame, self.ctx.canvas
@@ -164,6 +165,43 @@ class TkSmokeTests(unittest.TestCase):
         self.pump()
         self.assertTrue(self.ctx.canvas._show_grid)
         self.assertTrue(preferences.load_preferences(self.root / "settings.json")["show_grid"])
+
+    def test_training_menu_groups_har_and_routines_after_scenario_in_requested_order(self):
+        menubar = self.window.nametowidget(self.window.cget("menu"))
+        self.assertEqual([menubar.entrycget(index, "label") for index in range(menubar.index("end") + 1)
+                          if menubar.type(index) == "cascade"],
+                         ["File", "Settings", "Simulation", "Scenario", "Training"])
+        training = self.window.nametowidget(menubar.entrycget("Training", "menu"))
+        self.assertIs(training, self.ctx.training_menu)
+        labels = [training.entrycget(index, "label") for index in range(training.index("end") + 1)]
+        self.assertEqual(labels, ["Learned activity recognition…", "Generate daily routine…", "Compare houses…"])
+        scenario_labels = [self.ctx.scenario_menu.entrycget(index, "label")
+                           for index in range(self.ctx.scenario_menu.index("end") + 1)
+                           if self.ctx.scenario_menu.type(index) == "command"]
+        self.assertEqual(scenario_labels, ["Add points", "Add devices", "Add walls", "Add doors", "Add sensors", "Recognize rooms"])
+        self.assertIn(training, self.ctx._theme_menus)
+        self.assertEqual(self.ctx.simulation_menu.type(self.ctx.simulation_menu.index("LLM Smart Meter")), "command")
+        with patch("app.ui.learned_har.open_learned_har") as open_har:
+            training.invoke("Learned activity recognition…")
+            open_har.assert_not_called()
+            self.pump()
+            open_har.assert_called_once_with(self.ctx)
+        with patch("app.ui.har_comparison.open_house_comparison") as open_comparison:
+            training.invoke("Compare houses…")
+            open_comparison.assert_not_called()
+            self.pump()
+            open_comparison.assert_called_once_with(self.ctx)
+
+    def test_comparison_menu_opens_a_separate_window_without_starting_training(self):
+        from app.ui.har_comparison import open_house_comparison
+
+        self.ctx.training_menu.invoke("Compare houses…")
+        self.pump()
+        comparison = self.ctx._house_comparison_window
+        self.addCleanup(comparison.close)
+        self.assertEqual(comparison.window.title(), "Compare houses")
+        self.assertIsNone(getattr(self.ctx, "_learned_har_window", None))
+        self.assertIs(open_house_comparison(self.ctx), comparison)
 
     def test_activity_and_confidence_fit_the_panel_after_resizing(self):
         from activity import _learned_activity_text
@@ -278,7 +316,7 @@ class TkSmokeTests(unittest.TestCase):
 
         self.load_home()
         before = copy.deepcopy((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config))
-        self.ctx.scenario_menu.invoke("Generate daily routine…")
+        self.ctx.training_menu.invoke("Generate daily routine…")
         self.pump()
         routine = self.ctx._routine_generator_window
         self.addCleanup(routine.close)

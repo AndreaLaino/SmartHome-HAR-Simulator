@@ -23,18 +23,18 @@ class IrrigationConfig:
 
 class SmartPlug:
     def turn_on(self) -> None:
-        print("[SmartPlug] Corrente attivata")
+        print("[SmartPlug] Power on")
 
     def turn_off(self) -> None:
-        print("[SmartPlug] Corrente interrotta")
+        print("[SmartPlug] Power off")
 
 
 class ElectroValve:
     def open(self) -> None:
-        print("[ElectroValve] Valvola aperta: irrigazione avviata")
+        print("[ElectroValve] Valve open: irrigation started")
 
     def close(self) -> None:
-        print("[ElectroValve] Valvola chiusa: irrigazione fermata")
+        print("[ElectroValve] Valve closed: irrigation stopped")
 
 
 class SensorReader:
@@ -96,7 +96,7 @@ class IrrigationController:
             self.start_irrigation()
             self.monitor_until_stop()
         else:
-            print("[Controller] Condizioni non sufficienti: irrigazione non avviata")
+            print("[Controller] Conditions not met: irrigation not started")
 
     def monitor_until_stop(self) -> None:
         started_at = time.monotonic()

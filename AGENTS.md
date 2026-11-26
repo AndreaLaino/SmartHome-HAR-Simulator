@@ -7,6 +7,9 @@ instructions and experiment results in the relevant documentation.
 ## Communication and scope
 
 - Use the user's language and explain changes in plain, professional terms.
+- Keep all application-owned interface text, examples, generated explanations,
+  and export names in English. Preserve user-entered names, labels, and data.
+  LLM routine descriptions may be entered in English, Italian, or both.
 - Verify both the user's assumptions and your own claims against the code or
   test results. Explain disagreements; do not agree without checking.
 - Before changing application code, inspect the relevant implementation, then

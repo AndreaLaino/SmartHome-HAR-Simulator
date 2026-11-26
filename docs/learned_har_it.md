@@ -25,8 +25,11 @@ non entra nei nuovi frame HAR e viene ignorato nelle vecchie registrazioni.
 Riaddestra anche i modelli precedenti che utilizzavano direttamente ON/OFF.
 Con questa convenzione, un consumo di standby maggiore di 0 W produce ON.
 
-La finestra si apre da **Scenario → Learned activity recognition…** e ha tre
+La finestra si apre da **Training → Learned activity recognition…** e ha tre
 schede: **1 · Categories**, **2 · Record sessions**, **3 · Train & evaluate**.
+Il confronto con letture modificabili è una finestra autonoma, aperta da
+**Training → Compare houses…**. Per usare lo stesso modello su due case consulta la
+[guida al confronto e alle immagini degli alberi](har_comparison_it.md).
 
 ## Una prova veloce con i dati dimostrativi
 
@@ -34,7 +37,7 @@ schede: **1 · Categories**, **2 · Record sessions**, **3 · Train & evaluate**
    [`source_oven_tv.csv`](../examples/learned_har/source_oven_tv.csv).
    La cucina contiene `source_oven`; il soggiorno contiene `source_tv`.
    Ogni stanza ha un PIR e uno Smart Meter collegato al dispositivo.
-2. Apri **Scenario → Learned activity recognition…**. In **Categories** controlla
+2. Apri **Training → Learned activity recognition…**. In **Categories** controlla
    `Device_Cooking` per il forno, `Device_Entertainment` per la TV,
    `Sensor_Presence` per i PIR e `Sensor_Power` per i contatori.
 3. In **Train & evaluate**, premi **Add synthetic demo sessions**. Vengono
@@ -315,7 +318,9 @@ una misura in chilogrammi.
 | `har_data/sessions/` | Osservazioni, etichette e dizionario congelato di ogni registrazione. |
 | `har_data/activities.json` | Nomi personalizzati dei pulsanti attività, condivisi tra case. |
 | `har_data/models/` | Coppie di modelli addestrati, configurazione, seed, parametri e impronte delle sessioni sorgenti; anche i modelli precedenti sono conservati. |
+| `har_data/models/<nome>_<id>/` | Esportazione opzionale: indice JSON e tutti gli alberi PNG/SVG, separati per algoritmo e attività. |
 | `har_data/reports/` | Metriche e predizioni per algoritmo, con validazione, test sorgente e test target distinti. |
+| Report `probe_<id>.json`, nella destinazione scelta | Prova sintetica interattiva su due case: osservazioni modificate, etichette, ingressi e metriche. Non è una registrazione di training. |
 | `saves/<sessione>/har_comparison.jsonl` | Previsioni affiancate con tempo simulato, ID della coppia e dei modelli, attività e incertezze. `expected` contiene le etichette umane solo durante una registrazione, altrimenti `null`. |
 | Scenario `.csv` | Pianta, oggetti, identità della casa, categorie personalizzate e ID del modello attivo. |
 

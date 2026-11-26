@@ -42,9 +42,10 @@ def validate_model_name(value, existing_names=()):
 class ModelNameDialog(simpledialog.Dialog):
     """Editable comparison name; append to the suggestion or replace it all."""
 
-    def __init__(self, parent, initial_name, existing_names=()):
+    def __init__(self, parent, initial_name, existing_names=(), *, export_trees=None):
         self.initial_name = initial_name
         self.existing_names = set(existing_names)
+        self.export_trees = export_trees
         super().__init__(parent, title="Save model comparison")
 
     def body(self, master):
@@ -55,6 +56,11 @@ class ModelNameDialog(simpledialog.Dialog):
         self.entry.pack(fill="x", padx=8)
         self.entry.icursor(tk.END)
         self.entry.selection_clear()
+        if self.export_trees is not None:
+            ttk.Checkbutton(master, text="Export all tree images (128 per activity and algorithm)",
+                            variable=self.export_trees).pack(anchor="w", padx=8, pady=(10, 2))
+            ttk.Label(master, text="PNG images and complete SVGs are saved alongside the model. Export may take time.",
+                      wraplength=460).pack(anchor="w", padx=8)
         self.error = tk.StringVar(master)
         ttk.Label(master, textvariable=self.error, wraplength=460).pack(anchor="w", padx=8, pady=(6, 0))
         return self.entry
@@ -80,8 +86,8 @@ class ModelNameDialog(simpledialog.Dialog):
         self.result = self._chosen_name
 
 
-def ask_model_name(parent, *, initial_name, existing_names=()):
-    return ModelNameDialog(parent, initial_name, existing_names).result
+def ask_model_name(parent, *, initial_name, existing_names=(), export_trees=None):
+    return ModelNameDialog(parent, initial_name, existing_names, export_trees=export_trees).result
 
 
 def _config(ctx) -> dict:
@@ -178,6 +184,8 @@ def format_evaluation(report: dict) -> str:
     lines = []
     if report.get("scope") == "synthetic":
         lines.append("SYNTHETIC DEMONSTRATION: scripted observations and labels; this is not measured performance on real people.\n")
+    elif report.get("scope") == "human-labelled":
+        lines.append("DATA ORIGIN UNVERIFIED: human labels alone do not establish physical sensor acquisition.\n")
     lines.append(f"Labelled test observations: {count}")
     for name, label in (("exact_match_accuracy", "Exact activity-set accuracy"), ("micro_f1", "Micro F1"),
                         ("macro_f1", "Macro F1"), ("coverage", "Coverage (all activities decided)")):
@@ -218,6 +226,8 @@ class LearnedHARWindow:
         self.model_choices = {}
         self.model_names = {}
         self._jobs = queue.Queue()
+        self._progress_updates = queue.Queue()
+        self._export_cancelled = threading.Event()
         self._busy = False
         self._success_callback = None
         self._closed = False
@@ -564,6 +574,7 @@ class LearnedHARWindow:
         train_controls.grid(row=3, column=0, columnspan=3, sticky="ew", pady=8)
         ttk.Label(train_controls, text="Temporal context (simulated seconds)").pack(side="left")
         self.context_seconds = tk.StringVar(value="600")
+        self.export_trees = tk.BooleanVar(master=self.window, value=False)
         ttk.Entry(train_controls, textvariable=self.context_seconds, width=8).pack(side="left", padx=10)
         self.train_button = ttk.Button(train_controls, text="Train & compare RF + Gradient Boosting", command=lambda: self._safe(self.train))
         self.train_button.pack(side="left", padx=10)
@@ -686,11 +697,13 @@ class LearnedHARWindow:
             raise ValueError("Temporal context must be between 0 and 86400 seconds.")
         source_label = training_house_name(self.ctx, self.sessions, source_id, edited_name=self.house_name.get())
         chosen_name = ask_model_name(self.window, initial_name=suggested_model_name(source_label, source_id),
-                                     existing_names=self.model_names.values())
+                                     existing_names=self.model_names.values(), export_trees=self.export_trees)
         if chosen_name is None:
             self.status.set("Training cancelled.")
             return False
         chosen_name = validate_model_name(chosen_name, self.model_names.values())
+        export_trees = self.export_trees.get()
+        export_cancelled, progress_updates = self._export_cancelled, self._progress_updates
         storage = self.storage
         selected_sources = None if source_session_ids is None else frozenset(source_session_ids)
 
@@ -712,10 +725,20 @@ class LearnedHARWindow:
             report = evaluate_model(model, sessions)
             path = storage.DATA_DIR / "reports" / f"{model['model_id']}_evaluation.json"
             storage.atomic_json(path, report)
-            return model, report, path, sessions, storage.list_models()
+            export_path, export_error = None, None
+            if export_trees:
+                from har.tree_export import export_tree_images
+                try:
+                    progress_updates.put("Model saved. Preparing tree images…")
+                    export_path = export_tree_images(model, storage.DATA_DIR / "models", cancelled=export_cancelled,
+                        progress=lambda done, total: progress_updates.put(f"Model saved. Exporting tree images: {done}/{total}"))
+                except Exception as error:
+                    # Export is optional: keep a successfully saved model/report usable.
+                    export_error = str(error)
+            return model, report, path, sessions, storage.list_models(), export_path, export_error
 
         def success(result):
-            model, report, path, sessions, models = result
+            model, report, path, sessions, models, export_path, export_error = result
             self.refresh_data(sessions=sessions, models=models)
             for choice, model_id in self.model_choices.items():
                 if model_id == model["model_id"]:
@@ -733,8 +756,15 @@ class LearnedHARWindow:
                 prefix += "Source validation (model comparison):\n" + format_evaluation(validation_report) + "\n\n"
             if source_report:
                 prefix += "Source hold-out:\n" + format_evaluation(source_report) + "\n\nTarget evaluation:\n"
-            self._set_report(prefix + format_evaluation(report) + f"\n\nReport: {path}")
-            self.status.set("Training completed. Target labels were used only to evaluate the saved source model.")
+            suffix = f"\n\nReport: {path}"
+            if export_path is not None:
+                suffix += f"\nAll tree images and index: {export_path}"
+            if export_error:
+                suffix += f"\nTree export incomplete: {export_error}. The trained model and report were saved."
+            self._set_report(prefix + format_evaluation(report) + suffix)
+            self.status.set("Training completed. " + (f"Tree images: {export_path}" if export_path is not None else
+                            f"Tree export failed: {export_error}; model saved." if export_error else
+                            "Target labels were used only to evaluate the saved source model."))
             if on_trained is not None:
                 on_trained(model)
         self._run_worker(job, success)
@@ -792,6 +822,13 @@ class LearnedHARWindow:
             return
         while True:
             try:
+                progress = self._progress_updates.get_nowait()
+            except queue.Empty:
+                break
+            if self._busy:
+                self.status.set(progress)
+        while True:
+            try:
                 result, error = self._jobs.get_nowait()
             except queue.Empty:
                 break
@@ -810,6 +847,7 @@ class LearnedHARWindow:
     def close(self):
         # Recording belongs to the simulation context and survives this window.
         self._closed = True
+        self._export_cancelled.set()
         self._success_callback = None
         if self._poll_job is not None:
             self.window.after_cancel(self._poll_job)

@@ -44,6 +44,7 @@ class RoutineGeneratorWindow:
         self.window.rowconfigure(2, weight=1)
         ttk.Label(self.window, text=(
             "Describe one person's day → review the routine → generate and activate a model for the current house.\n"
+            "You can write in English or Italian. Generated routine text is in English.\n"
             "Examples and virtual sensor readings are generated automatically. Gaps remain unlabelled."),
             wraplength=850, padding=10).grid(row=0, column=0, sticky="ew")
         settings = ttk.Frame(self.window, padding=(10, 0))
@@ -119,9 +120,9 @@ class RoutineGeneratorWindow:
         self.status = tk.StringVar(value="Start with a description, a saved routine, or the local example.")
         ttk.Label(self.window, textvariable=self.status, wraplength=850, padding=(10, 0, 10, 10)).grid(
             row=5, column=0, sticky="ew")
-        self.description.insert("1.0", "Studente: si sveglia alle 06:30, fa colazione alle 07:00, esce alle 08:30, "
-                                "rientra alle 17:00 e usa il computer fino alle 19:00. "
-                                "Dopo cena si rilassa. Proponi le durate mancanti, indicandole nelle ipotesi.")
+        self.description.insert("1.0", "Student: wakes up at 06:30, has breakfast at 07:00, leaves at 08:30, "
+                                "returns at 17:00 and uses the computer until 19:00. "
+                                "Relaxes after dinner. Suggest any missing durations and list them in the assumptions.")
         apply_theme_tree(self.window, "light")
         self._poll_job = self.window.after(100, self._poll)
 

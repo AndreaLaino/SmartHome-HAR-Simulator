@@ -53,6 +53,7 @@ python -m unittest discover -s tests -p test_cloud_import.py -v
 | Cloud import and optional LLM processing | `test_cloud_import.py`, `test_llm_smartmeter.py`, `test_cycle_pipeline.py` |
 | Actual Tk widgets | `test_tk_smoke.py`, `test_learned_har_ui.py` (opt-in) |
 | Daily routines, Gemini boundary, virtual observations, compact sessions, automatic training/activation and Manual recognition | `test_routines.py`, `test_tk_smoke.py` (GUI opt-in) |
+| Two-house sensor probes, appliance On/Off and reproducible power profiles, standalone window lifecycle, frozen-model inputs, missing readings, labels, independent histories, tree image inventory and cancellation | `test_har_inspection.py`, `test_har_tree_export.py`, `test_har_inspection_ui.py` (GUI opt-in) |
 
 ## Real Tk smoke tests
 
@@ -73,6 +74,14 @@ Linux:
 ```bash
 SIMULATOR_GUI_TESTS=1 xvfb-run -a python -m unittest discover -s tests -p test_tk_smoke.py -v
 ```
+
+For HAR widget changes, also run the actual learned-HAR and two-house probe workflows:
+
+```bash
+SIMULATOR_GUI_TESTS=1 python -m unittest tests.test_learned_har_ui tests.test_har_inspection_ui -v
+```
+
+On Linux prefix the command with `xvfb-run -a` after the environment assignment.
 
 CI runs the headless suite on Windows and Linux with Python 3.10 and 3.12,
 uploads coverage XML reports, and runs the Tk smoke tests under Xvfb on Linux.

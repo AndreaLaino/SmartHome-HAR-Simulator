@@ -420,16 +420,21 @@ class GeminiRoutineTests(unittest.TestCase):
         response = Mock(status_code=200)
         response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
             "parts": [{"text": json.dumps(plan())}]}}]}
-        with patch("har.routine_llm.requests.post", return_value=response) as post:
-            result = suggest_plan("A student cooks at seven.", scene(), default_catalogue(), api_key="SECRET")
-        self.assertEqual(result["plan"]["name"], "Student")
-        request = post.call_args.kwargs
-        self.assertEqual(request["headers"], {"x-goog-api-key": "SECRET"})
-        self.assertNotIn("SECRET", json.dumps(request["json"]))
-        context = json.loads(request["json"]["contents"][0]["parts"][0]["text"])
-        self.assertNotIn("source-house", json.dumps(context))
-        self.assertNotIn("sensor_states", context)
-        self.assertIn("responseJsonSchema", request["json"]["generationConfig"])
+        for description in ("A student cooks at seven.", "Alle 07:00 preparo il caffè, poi esco di casa.",
+                            "Alle 07:00 preparo il caffè, then I leave the house."):
+            with self.subTest(description=description), patch("har.routine_llm.requests.post", return_value=response) as post:
+                result = suggest_plan(description, scene(), default_catalogue(), api_key="SECRET",
+                                      activity_names=["cucinare"])
+            self.assertEqual(result["plan"]["name"], "Student")
+            request = post.call_args.kwargs
+            self.assertEqual(request["headers"], {"x-goog-api-key": "SECRET"})
+            self.assertNotIn("SECRET", json.dumps(request["json"]))
+            context = json.loads(request["json"]["contents"][0]["parts"][0]["text"])
+            self.assertEqual(context["description"], description)
+            self.assertEqual(context["existing_activity_names"], ["cucinare"])
+            self.assertNotIn("source-house", json.dumps(context))
+            self.assertNotIn("sensor_states", context)
+            self.assertIn("responseJsonSchema", request["json"]["generationConfig"])
 
     def test_api_errors_and_truncation_do_not_leak_keys_or_server_response_bodies(self):
         for status in (400, 403, 404, 429, 500):

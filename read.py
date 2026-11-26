@@ -18,13 +18,24 @@ read_room_overrides: dict[str, str] = {}
 read_har_config: dict = {}
 
 def read_coordinates_from_file(file_path):
-    coordinates.clear()
-    read_walls.clear()
-    read_sensors.clear()
-    read_devices.clear()
-    read_doors.clear()
+    """Load into the existing editor lists, preserving their shared identities."""
+    data = read_scenario_data(file_path)
+    for target, key in ((coordinates, "points"), (read_walls, "walls"),
+                        (read_sensors, "sensors"), (read_devices, "devices"),
+                        (read_doors, "doors")):
+        target.clear()
+        target.extend(data[key])
     read_room_overrides.clear()
+    read_room_overrides.update(data["room_overrides"])
     read_har_config.clear()
+    read_har_config.update(data["har_config"])
+    return coordinates, read_walls, read_sensors, read_devices, read_doors
+
+
+def read_scenario_data(file_path):
+    """Parse a separate scene without changing the open editor or simulation."""
+    coordinates, read_walls, read_sensors, read_devices, read_doors = [], [], [], [], []
+    read_room_overrides, read_har_config = {}, {}
 
     # Variable to track the current section
     current_section = None
@@ -268,7 +279,10 @@ def read_coordinates_from_file(file_path):
             print(f"Coordinates not found: {point1}, {point2}")
             continue
         read_walls.append(Wall(x1=p1.x, y1=p1.y, x2=p2.x, y2=p2.y))
-    return coordinates, read_walls, read_sensors, read_devices, read_doors
+    return {"points": coordinates, "walls": read_walls, "sensors": read_sensors,
+            "devices": read_devices, "doors": read_doors,
+            "room_overrides": read_room_overrides, "har_config": read_har_config}
+
 
 def draw_points(coordinates, canvas):
     for point in coordinates:

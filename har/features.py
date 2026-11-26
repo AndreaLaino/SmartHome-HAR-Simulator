@@ -121,7 +121,8 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
             power = None
         # Electrical state is measured load, never the simulator's actuator state.
         # Passive-object occupancy continues to follow its associated load sensor.
-        state = (number(device.get("state")) > 0) if passive else (power > 0 if power is not None else None)
+        occupancy = number(device.get("state"), None) if passive else None
+        state = (occupancy > 0 if occupancy is not None else None) if passive else (power > 0 if power is not None else None)
         rated = max(number(device.get("power")), number(device.get("max_consumption")))
         for category in _known_categories(device, "device", catalogue):
             if category not in catalogue["device_categories"]:

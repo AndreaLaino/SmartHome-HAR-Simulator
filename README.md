@@ -46,6 +46,12 @@ The application opens the scenario editor. Existing scenarios can be loaded
 from the `File` menu, while the `Scenario` menu can be used to create points,
 walls, doors, sensors, and devices from scratch.
 
+The menu bar is ordered **File → Settings → Simulation → Scenario → Training**.
+The application interface and generated explanations use English; user-entered
+names and activity labels keep their original text.
+**Training** groups learned activity recognition and Gemini-assisted daily routine
+generation, including model training, two-house probes and optional tree images.
+
 On macOS, **Save As** uses the application's file browser. Choose a folder,
 enter the file name, and press **Save**; `.csv` is
 added when no extension is given. Scenario files are replaced only after a complete
@@ -63,7 +69,7 @@ Activity recognition now uses the trained model exclusively. The old appliance-n
 meal-time and entry/exit rules have been removed from `activity.py`; it manages
 model predictions, activity intervals and polling.
 
-Open **Scenario > Learned activity recognition…** to assign shared object
+Open **Training > Learned activity recognition…** to assign shared object
 categories, record observations with human activity labels, and compare Random
 Forest with Gradient Boosting on a source house. Both train one binary classifier
 per activity, using identical features and source session splits. The saved
@@ -112,9 +118,11 @@ manually into `har_data/` after this import do not add names automatically;
 use **Add activity** for any additional names.
 **Train & models…** opens the existing training tab.
 
-For an experimental text-to-routine workflow, open **Scenario > Generate daily
-routine…**. Gemini proposes a small editable JSON plan; a local virtual generator
-produces a synthetic HAR session for the loaded house. **Local example (no API)**
+For an experimental text-to-routine workflow, open **Training > Generate daily
+routine…**. Describe the day in English or Italian; newly generated routine text
+uses English and existing activity names are preserved. Gemini proposes a small
+editable JSON plan; a local virtual generator produces a synthetic HAR session
+for the loaded house. **Local example (no API)**
 works without credentials. Generated sessions use lossless frame deltas to avoid
 repeating unchanged scene data and are expanded when loaded for training.
 **Generate model & try on map** automatically creates nine varied source runs
@@ -135,8 +143,8 @@ leaving home, and returning home. **No activity (idle)** is a separate option.
 These are recording labels; recognition still requires labelled examples and
 a trained model. Custom labels and names in saved recordings/models are also listed.
 
-The window has three tabs: **Categories**, **Record sessions**, and **Train &
-evaluate**. Training uses at least three independent source simulations; target
+The recognition window has three tabs: **Categories**, **Record sessions**, and
+**Train & evaluate**. Training uses at least three independent source simulations; target
 sessions are reserved for evaluation. **Add synthetic demo sessions** offers a
 scripted trial whose results do not measure accuracy on real people. Model vote
 confidence is uncalibrated and differs from measured test accuracy.
@@ -158,6 +166,36 @@ Paired live predictions, simulated time, model IDs, and any current recording
 labels are appended to `saves/<session>/har_comparison.jsonl`. Without a labelled
 recording the expected activity is `null`; predictions are never treated as truth.
 The existing Activity Log continues to show Random Forest activity intervals.
+
+**Training > Compare houses…** opens a separate window with two saved CSV scenarios
+or recorded scene snapshots and one saved model. It can be used without opening
+the recognition/training window; closing either window leaves the other usable.
+Power readings are grey and read-only: click **On** to switch the linked appliance,
+and **Sample / advance both houses** updates watts from its predefined consumption
+profile with reproducible simulated noise. Off gives 0 W when the meter is observed;
+click **Observed** to separately simulate a missing meter. Other sensor values
+remain editable with a double-click; Enter or a click elsewhere confirms,
+Escape cancels, and an empty cell means a missing reading. Changing the model
+preserves compatible switches, sensor readings and expected labels for unchanged
+houses; time, profiles, history and scores restart for the new model. Use
+**Sample / advance both houses** to compare each activity's RF/Gradient
+Boosting score, decision and uncertainty. Both houses use the frozen model inputs
+and independent simulated-time histories. Optional true labels produce per-house,
+per-activity precision, recall, F1 and coverage for this probe. **Save probe…**
+saves observations, labels, model fingerprint, input values, profile definitions,
+power switches, simulation seed and scores.
+All edited probes are **synthetic**, even when based on a physical recording;
+they are not independent held-out estimates of transfer performance. Human labels
+alone do not establish real sensor acquisition. See the
+[two-house probe and tree export guide](docs/har_comparison_it.md).
+
+In the model naming dialog, optionally check **Export all tree images**. This also
+works when training from the daily routine generator. A folder alongside the model
+JSON contains an index and `trees/<algorithm>/<activity>/tree_001.png` through
+`tree_128.png` for each activity and algorithm. Each tree also has a complete
+scalable SVG in its activity's `svg/` subfolder. The current pair produces 256 PNGs
+per activity; export runs in the background and can take time. Export failure
+preserves the saved model and evaluation report.
 
 New models use independent binary activity classifiers (one per label and algorithm).
 Each tree can compare all input features when selecting its splits, so a strong

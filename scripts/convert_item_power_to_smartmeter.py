@@ -47,10 +47,10 @@ def resolve_input_path(value: str) -> Path:
 
     checked = "\n".join(f"  - {candidate}" for candidate in candidates)
     raise FileNotFoundError(
-        f"File sorgente non trovato: {value}\n"
-        "Percorsi controllati:\n"
+        f"Source file not found: {value}\n"
+        "Checked paths:\n"
         f"{checked}\n"
-        "Suggerimento: trascina il file nel terminale oppure indica il percorso completo."
+        "Tip: drag the file into the terminal or provide its full path."
     )
 
 
@@ -185,37 +185,37 @@ def convert(
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Converte un file item_id/time/value in un CSV smartmeter compatibile col simulatore."
+        description="Convert an item_id/time/value file to a simulator-compatible smart meter CSV."
     )
-    parser.add_argument("input", nargs="?", help="File sorgente con colonne item_id, time, value.")
-    parser.add_argument("-o", "--output", help="File CSV di destinazione.")
-    parser.add_argument("--device", help="Nome dispositivo, ad esempio dishwasher.")
-    parser.add_argument("--device-id", help="ID dispositivo, ad esempio sm_dw.")
-    parser.add_argument("--ip", help="Indirizzo IP associato allo smart meter.")
-    parser.add_argument("--item-id", help="Filtra solo un item_id del file sorgente.")
-    parser.add_argument("--seed", type=int, help="Seed opzionale per rendere ripetibili tensione e corrente.")
+    parser.add_argument("input", nargs="?", help="Source file with item_id, time and value columns.")
+    parser.add_argument("-o", "--output", help="Destination CSV file.")
+    parser.add_argument("--device", help="Device name, for example dishwasher.")
+    parser.add_argument("--device-id", help="Device ID, for example sm_dw.")
+    parser.add_argument("--ip", help="IP address associated with the smart meter.")
+    parser.add_argument("--item-id", help="Include only this item_id from the source file.")
+    parser.add_argument("--seed", type=int, help="Optional seed for reproducible voltage and current values.")
     args = parser.parse_args()
 
     if args.seed is not None:
         random.seed(args.seed)
 
-    input_path = resolve_input_path(args.input or ask("File sorgente"))
-    device = args.device or ask("Dispositivo", input_path.stem)
-    device_id = args.device_id or ask("ID dispositivo", f"sm_{sanitize_filename(device)}")
-    ip = args.ip or ask("IP smart meter", "0.0.0.0")
+    input_path = resolve_input_path(args.input or ask("Source file"))
+    device = args.device or ask("Device", input_path.stem)
+    device_id = args.device_id or ask("Device ID", f"sm_{sanitize_filename(device)}")
+    ip = args.ip or ask("Smart meter IP", "0.0.0.0")
     if args.item_id is not None:
         item_id_filter = args.item_id
     elif sys.stdin.isatty():
-        item_id_filter = ask("Item ID da filtrare (invio = tutti)", "")
+        item_id_filter = ask("Item ID to filter (Enter = all)", "")
     else:
         item_id_filter = ""
     item_id_filter = item_id_filter or None
 
     default_output = Path("devices") / f"smartmeter_{sanitize_filename(device_id)}.csv"
-    output_path = resolve_output_path(args.output or ask("File di output", str(default_output)))
+    output_path = resolve_output_path(args.output or ask("Output file", str(default_output)))
 
     written = convert(input_path, output_path, device, device_id, ip, item_id_filter)
-    print(f"Creato {output_path} con {written} record.")
+    print(f"Created {output_path} with {written} records.")
     return 0
 
 

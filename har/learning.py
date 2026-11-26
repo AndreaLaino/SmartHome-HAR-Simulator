@@ -288,7 +288,7 @@ def _forest_probabilities(trees, vector, output_count):
 
 
 def _score(model, sessions):
-    expected, predicted, records = [], [], []
+    records = []
     for session in sessions:
         _check_dictionary(session, model["catalogue"])
         names, rows = encode_session(session, model["catalogue"], model["window_seconds"],
@@ -297,11 +297,17 @@ def _score(model, sessions):
             raise ValueError("Session feature schema differs from the trained model.")
         for vector, labels in rows:
             result = predict_vector(model, vector)
-            expected.append(set(labels))
-            predicted.append(set(result["activities"]))
             records.append({"session_id": session["session_id"], "house_id": session["house_id"],
                             "expected": labels, **result})
-    classes = sorted(set(model["labels"]) | {label for labels in expected for label in labels})
+    return score_predictions(model["labels"], records)
+
+
+def score_predictions(labels, records):
+    """Score labelled observations only, preserving the runtime's abstentions."""
+    records = [row for row in records if row.get("expected") is not None]
+    expected = [set(row["expected"]) for row in records]
+    predicted = [set(row["activities"]) for row in records]
+    classes = sorted(set(labels) | {label for truth in expected for label in truth})
     per_activity = {}
     tp_total = fp_total = fn_total = 0
     for label in classes:
@@ -319,12 +325,12 @@ def _score(model, sessions):
                                         for truth, guess, row in zip(expected, predicted, records)) / len(expected) if expected else None,
             "micro_f1": 2 * tp_total / denominator if expected and denominator else None,
             "macro_f1": sum(row["f1"] for row in per_activity.values()) / len(classes) if expected and classes else None,
-            "per_activity": per_activity, "unknown_activities": sorted(set(classes) - set(model["labels"])),
+            "per_activity": per_activity, "unknown_activities": sorted(set(classes) - set(labels)),
             "coverage": sum(not row["abstained"] for row in records) / len(records) if records else None,
             "per_activity_coverage": {
-                label: sum(label not in row.get("uncertain_activities", model["labels"] if row["abstained"] else [])
+                label: sum(label not in row.get("uncertain_activities", labels if row["abstained"] else [])
                            for row in records) / len(records) if records else None
-                for label in model["labels"]
+                for label in labels
             },
             "predictions": records}
 

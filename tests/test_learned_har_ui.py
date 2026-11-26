@@ -150,6 +150,7 @@ class LearnedHARPresentationTests(unittest.TestCase):
         self.assertEqual(text.count("Coverage (all activities decided): 90.0%"), 2)
         self.assertIn("Record labelled target sessions", format_evaluation({"labelled_samples": 0}))
         self.assertIn("SYNTHETIC DEMONSTRATION", format_evaluation({"labelled_samples": 10, "scope": "synthetic"}))
+        self.assertIn("DATA ORIGIN UNVERIFIED", format_evaluation({"labelled_samples": 10, "scope": "human-labelled"}))
 
 
 @unittest.skipUnless(os.environ.get("SIMULATOR_GUI_TESTS") == "1", "Set SIMULATOR_GUI_TESTS=1 for real Tk tests")

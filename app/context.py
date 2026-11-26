@@ -16,6 +16,7 @@ class AppContext:
     file_menu: Optional[tk.Menu] = None
     scenario_menu: Optional[tk.Menu] = None
     simulation_menu: Optional[tk.Menu] = None
+    training_menu: Optional[tk.Menu] = None
 
     # State variables
     load_active: bool = False
