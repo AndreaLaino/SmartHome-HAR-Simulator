@@ -6,7 +6,9 @@ import re
 
 import requests
 
-from har.routines import DEFAULT_MODEL, MODES, available_objects, validate_plan
+from har.routines import (
+    DEFAULT_MODEL, MODES, _validated_plan_header, available_objects, resolve_plan, validate_plan,
+)
 
 
 class InvalidRoutineProposal(ValueError):
@@ -16,6 +18,50 @@ class InvalidRoutineProposal(ValueError):
         super().__init__(message)
         self.plan = deepcopy(plan)
         self.model = model
+
+
+def prepare_routine_plan(plan, runtime, catalogue):
+    """Skip unusable generated intentions without inventing training truth."""
+    prepared = _validated_plan_header(plan)
+    proposed, prepared["periods"] = prepared["periods"], []
+    skipped = []
+    for index, period in enumerate(proposed, 1):
+        try:
+            single = validate_plan({**prepared, "periods": [period]}, catalogue)["periods"][0]
+            if single["mode"] == "unknown" or single["labels"] is None:
+                raise ValueError("No simulated, labelled activity is available for this period.")
+            checked, _ = resolve_plan({**prepared, "periods": prepared["periods"] + [single]},
+                                      runtime, catalogue)
+        except ValueError as error:
+            details = (f"{period.get('start', '?')}-{period.get('end', '?')}, "
+                       f"requested labels {json.dumps(period.get('labels'), ensure_ascii=False)}"
+                       if isinstance(period, dict) else "invalid period")
+            reason = re.sub(r"^Period \d+: ", "", str(error))
+            skipped.append(f"Skipped period {index} ({details}): {reason} This period contributes no training labels.")
+            continue
+        prepared["periods"] = checked["periods"]
+    if not any(period["labels"] for period in prepared["periods"]):
+        raise ValueError("No supported labelled activities remain. Describe an activity that can be simulated in this house.")
+    prepared["assumptions"].extend(skipped)
+    return validate_plan(prepared, catalogue), skipped
+
+
+def validate_activity_policy(plan, existing_names, *, allow_new_activities=True):
+    """Return proposed new names; keep vocabulary policy separate from features."""
+    if type(allow_new_activities) is not bool:
+        raise ValueError("Allow new activities must be enabled or disabled.")
+    if not isinstance(existing_names, (list, tuple)) or any(
+            not isinstance(name, str) or not name.strip() for name in existing_names):
+        raise ValueError("Existing activities must be a list of nonempty names.")
+    if not allow_new_activities and not existing_names:
+        raise ValueError("No saved activities are available. Enable 'Allow new activities (English)' or add activities first.")
+    known = set(existing_names)
+    proposed = list(dict.fromkeys(label for period in plan["periods"]
+                                  for label in (period.get("labels") or []) if label not in known))
+    if proposed and not allow_new_activities:
+        raise ValueError("New activities are disabled: " + ", ".join(proposed)
+                         + ". Enable 'Allow new activities (English)' or use saved activity names.")
+    return proposed
 
 
 def response_schema(catalogue):
@@ -99,13 +145,24 @@ def _api_error(response, api_key):
     return text[:1000]
 
 
-def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODEL, activity_names=()):
+def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODEL, activity_names=(),
+                 allow_new_activities=True):
     if not isinstance(description, str) or not description.strip() or len(description) > 20000:
         raise ValueError("Describe one person's day using between 1 and 20000 characters.")
     if not isinstance(api_key, str) or not api_key.strip():
         raise ValueError("Enter a Gemini API key or set GEMINI_API_KEY.")
     if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,100}", model):
         raise ValueError("Enter a Gemini model identifier, without a URL or models/ prefix.")
+    validate_activity_policy({"periods": []}, activity_names, allow_new_activities=allow_new_activities)
+    activity_policy = (
+        "You may propose new concise activity labels in English for person activities explicitly described by the user. "
+        "Reuse existing names when their meanings match. A new label still requires an action the simulator can represent. "
+        "Do not infer or invent a person's activity merely because an appliance is on. "
+        if allow_new_activities else
+        "Use ONLY the supplied existing_activity_names, preserving their spelling exactly. "
+        "Do not create new labels or replace an unsupported activity with a similar existing one. "
+        "For a requested activity outside that vocabulary, use unknown with labels=null and explain it in assumptions. "
+    )
     instructions = (
         "Convert the user's description into a compact one-person, one-day routine for a smart-home simulator. "
         "Understand descriptions written in English or Italian, including mixed-language descriptions. "
@@ -136,10 +193,11 @@ def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODE
         "Do not generate sensor readings, watts, geometry, IDs or per-second observations. "
         "Write the routine name, assumptions and newly proposed activity labels in English, even if the "
         "description is in another language. Preserve supplied existing activity names exactly. "
+        + activity_policy +
         "Return only JSON matching the supplied schema."
     )
     context = {"description": description, "available_objects": available_objects(runtime, catalogue),
-               "existing_activity_names": list(activity_names)}
+               "existing_activity_names": list(activity_names), "allow_new_activities": allow_new_activities}
     try:
         response = requests.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -166,7 +224,9 @@ def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODE
     except (KeyError, IndexError, TypeError, json.JSONDecodeError):
         raise ValueError("Gemini returned no usable JSON plan. Retry or edit the routine manually.") from None
     try:
-        validated = validate_plan(plan, catalogue)
+        validated, skipped = prepare_routine_plan(plan, runtime, catalogue)
+        new_names = validate_activity_policy(validated, activity_names, allow_new_activities=allow_new_activities)
     except ValueError as error:
         raise InvalidRoutineProposal(plan, model, str(error)) from None
-    return {"plan": validated, "model": model, "provider": "gemini"}
+    return {"plan": validated, "model": model, "provider": "gemini", "new_activity_names": new_names,
+            "skipped_periods": skipped}

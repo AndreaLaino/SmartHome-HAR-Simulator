@@ -338,6 +338,27 @@ class LearnedHARWindowTests(unittest.TestCase):
         self.ui.deactivate_model()
         self.assertIsNone(self.ctx.har_config["model_id"])
 
+    def test_opening_uses_only_metadata_and_preserves_names_counts_and_active_selection(self):
+        dictionary = catalogue.load_catalogue()
+        storage.save_session({"schema_version": 1, "session_id": "fast-session", "house_id": "source-house",
+                              "house_label": "Source house", "partition": "source", "catalogue": dictionary,
+                              "frames": []}, compact=True)
+        storage.save_model({"model_id": "fast-model", "source_house_id": "source-house",
+                            "display_name": "Saved model", "trees": []})
+        self.ctx.har_config["model_id"] = "fast-model"
+        self.ui.close()
+        with patch.object(storage, "list_sessions", side_effect=AssertionError("Full sessions loaded while opening")), \
+                patch.object(storage, "list_models", side_effect=AssertionError("Full models loaded while opening")), \
+                patch.object(storage, "validate_session", side_effect=AssertionError("Frames validated while opening")):
+            self.ui = LearnedHARWindow(self.ctx)
+            self.pump()
+            self.ui.refresh_data()
+        self.assertEqual(self.ui.source_houses[self.ui.source.get()], "source-house")
+        self.assertEqual(self.ui.model_choices[self.ui.model.get()], "fast-model")
+        self.assertIn("Saved model", self.ui.model_status.get())
+        self.assertEqual(self.ui.session_summary.get(), "Source sessions: 1 · Target sessions in other houses: 0")
+        self.assertNotIn("frames", self.ui.sessions[0])
+
     def test_session_loading_keeps_tk_responsive_and_reports_read_errors(self):
         self.ui.source_houses = {"Source": "source_house"}
         self.ui.source.set("Source")

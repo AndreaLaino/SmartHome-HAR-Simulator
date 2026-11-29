@@ -37,7 +37,7 @@ def clock_seconds(value, *, end=False):
     return hours * 3600 + minutes * 60
 
 
-def validate_plan(plan, catalogue):
+def _validated_plan_header(plan):
     if not isinstance(plan, dict) or type(plan.get("schema_version")) is not int or plan["schema_version"] != 1:
         raise ValueError("Unsupported routine schema.")
     if set(plan) - {"schema_version", "name", "assumptions", "periods"}:
@@ -53,6 +53,11 @@ def validate_plan(plan, catalogue):
     result = deepcopy(plan)
     result["name"] = result["name"].strip()
     result["assumptions"] = list(assumptions)
+    return result
+
+
+def validate_plan(plan, catalogue):
+    result = _validated_plan_header(plan)
     previous_end = 0
     for index, period in enumerate(result["periods"], 1):
         if (not isinstance(period, dict)
@@ -181,11 +186,62 @@ def _vary_plan(plan, rng):
     return varied
 
 
-def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_seconds=60):
-    """Generate a reproducible source batch, including explicit negative controls.
+def _source_episodes(plan, rng):
+    """Additional controlled intentions, independent of activity-name spelling."""
+    actions = [(index, period) for index, period in enumerate(plan["periods"])
+               if period["mode"] in {"use", "start_cycle"}]
 
-    A separate 15-minute absence control precedes each varied day. Undescribed
-    intervals in the user's day remain unlabelled. No LLM or live sensors run.
+    def place(period, start):
+        duration = (clock_seconds(period["end"], end=True) - clock_seconds(period["start"])) // 60
+        shifted = deepcopy(period)
+        shifted["start"] = f"{start // 60:02d}:{start % 60:02d}"
+        stop = start + duration
+        shifted["end"] = f"{stop // 60:02d}:{stop % 60:02d}"
+        return shifted, stop
+
+    def finish(periods, stop, kind, indices):
+        end = min(1440, stop + CONTROL_SECONDS // 60)
+        if stop < end:
+            periods.append({"start": f"{stop // 60:02d}:{stop % 60:02d}",
+                            "end": f"{end // 60:02d}:{end % 60:02d}",
+                            "mode": "outside", "labels": []})
+        return ({"schema_version": 1, "name": "Synthetic source experiment", "periods": periods},
+                {"kind": kind, "period_indices": indices}, end * 60)
+
+    for index, period in actions:
+        shifted, stop = place(period, 0)
+        yield finish([shifted], stop, "isolated-action", [index])
+
+    cycles = [(index, period) for index, period in actions if period["mode"] == "start_cycle"]
+    if len(cycles) < 2:
+        return
+    rng.shuffle(cycles)
+    # Each cycle is also started with another cycle already running. The
+    # reversed orders remove a fixed predecessor as a surrogate for the label.
+    for (first_index, first), (second_index, second) in zip(cycles, cycles[1:] + cycles[:1]):
+        preceding, stop = place(first, 0)
+        remaining = first["cycle_minutes"] - stop
+        if remaining <= 0:
+            continue
+        gap = rng.randint(0, min(5, max(0, math.ceil(remaining) - 1)))
+        following, end = place(second, stop + gap)
+        if end > 1440:
+            continue
+        periods = [preceding]
+        if gap:
+            periods.append({"start": preceding["end"], "end": following["start"],
+                            "mode": "outside", "labels": []})
+        periods.append(following)
+        yield finish(periods, end, "preceding-cycle", [first_index, second_index])
+
+
+def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_seconds=60):
+    """Generate source days plus isolated actions and varied preceding cycles.
+
+    Controlled episodes include cold starts and varied absence lead-ins. Labels
+    describe the person's action and explicit departure, not a running machine.
+    Original day gaps stay unlabelled. A whole source run stays in one split.
+    No LLM or live sensors run here.
     """
     plan, _ = resolve_plan(plan, runtime, catalogue, seed=seed)
     if not any(period["labels"] for period in plan["periods"]):
@@ -193,7 +249,7 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
     control = generate_session({
         "schema_version": 1, "name": "Synthetic absence control", "periods": [
             {"start": "00:00", "end": "00:15", "mode": "outside", "labels": []}],
-    }, runtime, catalogue, seed=seed, sample_seconds=sample_seconds)
+    }, runtime, catalogue, seed=seed, sample_seconds=sample_seconds, stop_seconds=CONTROL_SECONDS)
     control_frames = [frame for frame in control["frames"] if frame["time_seconds"] < CONTROL_SECONDS]
     rng, traces, accepted = random.Random(seed), set(), 0
     for attempt in range(SOURCE_RUN_COUNT * 20):
@@ -210,20 +266,58 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
         for frame in session["frames"]:
             frame["time_seconds"] += CONTROL_SECONDS
         session["frames"] = deepcopy(control_frames) + session["frames"]
+        routine_end = session["frames"][-1]["time_seconds"]
+        offset = routine_end + sample_seconds
+        episodes, skipped = [], []
+        episode_rng = random.Random(run_seed)
+        for episode_index, (episode_plan, metadata, stop) in enumerate(
+                _source_episodes(session["generator"]["plan"], episode_rng)):
+            episode_seed = episode_rng.randrange(2**32)
+            try:
+                episode = generate_session(episode_plan, runtime, catalogue, seed=episode_seed,
+                                           sample_seconds=sample_seconds, stop_seconds=stop)
+            except ValueError as error:
+                # Two intended cycles can resolve to the same appliance. Do
+                # not invent a second object or change the original truth.
+                if metadata["kind"] != "preceding-cycle" or "overlap" not in str(error):
+                    raise
+                skipped.append({**metadata, "reason": str(error)})
+                continue
+            # Nine source groups provide three cold, three short-history and
+            # three warm-history examples of every action before splitting.
+            lead = (0, 300, CONTROL_SECONDS)[(accepted + episode_index) % 3]
+            for frame in deepcopy(control_frames):
+                if frame["time_seconds"] >= lead:
+                    continue
+                frame["time_seconds"] += offset
+                session["frames"].append(frame)
+            start = offset + lead
+            for frame in episode["frames"]:
+                frame["time_seconds"] += start
+                session["frames"].append(frame)
+            episodes.append({**metadata, "seed": episode_seed, "plan": episode["generator"]["plan"],
+                             "control_start_seconds": offset, "control_seconds": lead, "start_seconds": start,
+                             "end_seconds": start + stop})
+            offset = start + stop + sample_seconds
         trace = hashlib.sha256(json.dumps(
             [{key: value for key, value in frame.items() if key != "labels"} for frame in session["frames"]],
             sort_keys=True, allow_nan=False).encode()).hexdigest()
         if trace in traces:
             continue
         traces.add(trace)
-        identity = "routine-source-batch-v1:" + session["simulation_session_id"]
+        identity = "routine-source-batch-v2:" + session["simulation_session_id"]
         session["simulation_session_id"] = "routine-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
         session["generator"]["source_batch"] = {
-            "version": 1, "seed": seed, "index": accepted, "count": SOURCE_RUN_COUNT,
+            "version": 2, "seed": seed, "index": accepted, "count": SOURCE_RUN_COUNT,
             "control_seconds": CONTROL_SECONDS, "time_jitter_minutes": 15,
             "duration_jitter_fraction": .2, "duration_jitter_max_minutes": 15,
-            "original_plan": deepcopy(plan),
+            "original_plan": deepcopy(plan), "routine_end_seconds": routine_end,
+            "supplementary_episodes": episodes, "skipped_episodes": skipped,
         }
+        session["generator"]["limits"].append(
+            "Source augmentation adds controlled isolated actions and preceding cycles after the original day. "
+            "Observation history resets at each experiment boundary; source groups remain intact when split. "
+            "These synthetic experiments do not establish real-world recognition performance.")
         yield session
         accepted += 1
         if accepted == SOURCE_RUN_COUNT:
@@ -232,7 +326,7 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
                      "Check that its actions allow different timings or compatible objects.")
 
 
-def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, partition="source"):
+def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, partition="source", stop_seconds=86400):
     """Sample an isolated virtual scene, retaining unknown intervals as unknown.
 
     Occupancy jumps between selected object centres; there is no animated route.
@@ -247,6 +341,8 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
         raise ValueError("Seed must be an integer between 0 and 4294967295.")
     if type(sample_seconds) is not int or not 10 <= sample_seconds <= 300:
         raise ValueError("Sample interval must be an integer between 10 and 300 seconds.")
+    if type(stop_seconds) is not int or not 0 < stop_seconds <= 86400:
+        raise ValueError("Stop time must be between 1 and 86400 simulated seconds.")
     if partition not in {"source", "target"}:
         raise ValueError("Choose source or target.")
     scene = deepcopy(runtime)
@@ -264,16 +360,19 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
         obj.state = 0
     plan, resolved = resolve_plan(plan, scene, catalogue, seed=seed)
     base_frame = capture_frame({}, scene, 0, catalogue)
-    identity = json.dumps({"house": config["house_id"], "scene": base_frame,
-                           "periods": [{key: value for key, value in period.items() if key != "labels"}
-                                       for period in plan["periods"]],
-                           "seed": seed, "sample_seconds": sample_seconds}, sort_keys=True)
+    identity_data = {"house": config["house_id"], "scene": base_frame,
+                     "periods": [{key: value for key, value in period.items() if key != "labels"}
+                                 for period in plan["periods"]],
+                     "seed": seed, "sample_seconds": sample_seconds}
+    if stop_seconds != 86400:
+        identity_data["stop_seconds"] = stop_seconds
+    identity = json.dumps(identity_data, sort_keys=True)
     run_id = "routine-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
     rng = random.Random(seed)
     epoch = datetime(2000, 1, 1)
     periods = [(clock_seconds(p["start"]), clock_seconds(p["end"], end=True), p, obj) for p, obj in resolved]
-    times = sorted(set(range(0, 86401, sample_seconds)) | {0, 86400}
-                   | {time for start, end, _, _ in periods for time in (start, end)})
+    times = sorted(set(range(0, stop_seconds + 1, sample_seconds)) | {0, stop_seconds}
+                   | {time for start, end, _, _ in periods for time in (start, end) if time <= stop_seconds})
     cycles = []
     for start, _end, period, obj in periods:
         if period["mode"] == "start_cycle":
@@ -286,7 +385,7 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
         if period["mode"] == "use" and not is_fixture(obj):
             if any(other is obj and max(start, a) < min(end, b) for a, b, other in cycles):
                 raise ValueError("An attended use overlaps a running cycle on the same appliance.")
-    times = sorted(set(times) | {stop for _start, stop, _obj in cycles if stop <= 86400})
+    times = sorted(set(times) | {stop for _start, stop, _obj in cycles if stop <= stop_seconds})
     frames = []
     devices = {obj.name: obj for obj in scene["devices"]}
     for seconds in times:
@@ -349,6 +448,7 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
         "created_at": datetime.now(timezone.utc).isoformat(), "provenance": "scripted-synthetic",
         "catalogue": deepcopy(catalogue), "frames": frames,
         "generator": {"kind": "daily-routine", "version": 1, "seed": seed, "sample_seconds": sample_seconds,
+                      "stop_seconds": stop_seconds,
                       "plan": plan, "limits": ["Instant moves between object centres; fixed walls and doors.",
                                               "Predefined/rated appliance loads with seeded 2% variability.",
                                               "Food-storage devices run in the background; other unused devices are off.",

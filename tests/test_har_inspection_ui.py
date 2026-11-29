@@ -16,6 +16,7 @@ from app.ui.har_comparison import open_house_comparison
 from app.ui.learned_har import LearnedHARWindow, ModelNameDialog
 from har import storage
 from har.demo import demo_sessions
+from har.inspection import TwoHouseProbe, house_from_session
 from har.learning import train_comparison
 from models import Device, Sensor
 
@@ -92,6 +93,61 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         self.panel.start_comparison()
         self.wait()
         self.assertIsNotNone(self.panel.probe, self.ui.status.get())
+
+    def test_metadata_refresh_loads_only_selected_recordings_and_model_with_identical_probe_results(self):
+        panel = self.panel
+        expected_choices = {name: value["session_id"] for name, (kind, value) in panel.house_choices.items()
+                            if kind == "session"}
+        empty = dict(self.sessions[0], session_id="empty-scene", frames=[], created_at="2099-01-01")
+        storage.save_session(empty)
+        with patch.object(storage, "list_sessions", side_effect=AssertionError("Full archive loaded")), \
+                patch.object(storage, "list_models", side_effect=AssertionError("All model trees loaded")), \
+                patch.object(storage, "load_session", wraps=storage.load_session) as load_session, \
+                patch.object(storage, "load_model", wraps=storage.load_model) as load_model:
+            self.ui.refresh_data()
+            self.wait()
+            self.assertEqual({name: value["session_id"] for name, (kind, value) in panel.house_choices.items()
+                              if kind == "session"}, expected_choices)
+            self.assertTrue(all("frames" not in value and value["frame_count"] > 0
+                                for kind, value in panel.house_choices.values() if kind == "session"))
+            load_session.assert_not_called()
+            load_model.assert_not_called()
+            selected_ids = [panel.house_choices[panel.house_variables[side].get()][1]["session_id"]
+                            for side in ("A", "B")]
+            self.load_probe()
+            self.assertEqual([call.args[0] for call in load_session.call_args_list], selected_ids)
+            load_model.assert_called_once_with(self.model["model_id"])
+        reference = TwoHouseProbe(self.model, *(house_from_session(storage.load_session(identifier))
+                                                for identifier in selected_ids), simulate_power=True)
+        self.assertEqual(panel.probe.houses, reference.houses)
+        for side in ("A", "B"):
+            panel.truth_vars[side].set("cooking")
+        for _ in range(2):
+            panel.advance()
+            reference.step(30, labels={"A": ["cooking"], "B": ["cooking"]})
+        self.assertEqual(panel.probe.records, reference.records)
+        self.assertEqual(panel.probe.vectors, reference.vectors)
+        self.assertEqual(panel.probe.metrics(), reference.metrics())
+
+    def test_selected_files_are_read_fresh_and_invalid_recordings_cannot_replace_the_probe(self):
+        self.ui.refresh_data()
+        self.wait()
+        identifier = self.panel.house_choices[self.panel.house_variables["B"].get()][1]["session_id"]
+        changed = storage.load_session(identifier)
+        changed["frames"][-1]["sensor_states"]["probe-temperature"]["state"] = [31]
+        path = storage.save_session(changed, compact=True)
+        model = dict(self.model, display_name="Updated saved model")
+        storage.save_model(model)
+        self.load_probe()
+        self.assertEqual(self.panel.probe.model["display_name"], "Updated saved model")
+        self.assertEqual(self.panel.probe.readings["B"]["probe-temperature", "state"], 31)
+        original = self.panel.probe
+        changed["frames"][-1]["sensor_states"] = "invalid observations"
+        storage.atomic_json(path, changed)
+        self.panel.start_comparison()
+        self.wait()
+        self.assertIs(self.panel.probe, original)
+        self.assertIn("sensor_states must be an object", self.ui.status.get())
 
     def edit_value(self, side, iid, text, *, confirm=True, editable=True):
         tree = self.panel.sensor_trees[side]
@@ -322,9 +378,14 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
             self.edit_value(side, iid, "23.25")
             panel.truth_vars[side].set("cooking")
         old_a = deepcopy(panel.probe.readings["A"])
-        choice = next(key for key, (kind, value) in panel.house_choices.items()
-                      if kind == "csv" and value.name == "target_microwave_console.csv")
-        panel.house_variables["B"].set(choice)
+        path = Path(self.temporary.name) / "another-house.csv"
+        path.write_text(
+            "Positions\n\nWalls\n\nSensors\n"
+            "target_kitchen_power,260,160,Smart Meter,0,1100,1,0,None,0,target_microwave\n\n"
+            "Devices\ntarget_microwave,200,160,Microwave,1100,0,1100,1100,0,1\n",
+            encoding="utf-8")
+        with patch("app.io.safe_dialog.ask_open_file", return_value=str(path)):
+            panel.browse("B")
         panel.start_comparison()
         self.wait()
         self.assertEqual(panel.probe.readings["A"], old_a)
@@ -380,7 +441,7 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
 
     def test_closing_during_loading_discards_result_and_cancels_only_its_own_callbacks(self):
         release, done = threading.Event(), threading.Event()
-        original = storage.list_sessions
+        original = storage.list_session_metadata
 
         def delayed_sessions():
             try:
@@ -390,7 +451,7 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
             finally:
                 done.set()
 
-        with patch.object(storage, "list_sessions", side_effect=delayed_sessions):
+        with patch.object(storage, "list_session_metadata", side_effect=delayed_sessions):
             self.ui.refresh_data()
             callback = self.ui._poll_job
             self.assertTrue(self.ui._busy)

@@ -122,18 +122,54 @@ For an experimental text-to-routine workflow, open **Training > Generate daily
 routine…**. Describe the day in English or Italian; newly generated routine text
 uses English and existing activity names are preserved. Gemini proposes a small
 editable JSON plan; a local virtual generator produces a synthetic HAR session
-for the loaded house. **Local example (no API)**
-works without credentials. Generated sessions use lossless frame deltas to avoid
+for the loaded house. Saved or manually edited JSON routines work without
+credentials. Open **Preview** to validate the routine and review object
+assignments and assumptions; generation also validates before saving any data.
+Seed 42, one sample per simulated minute, source sessions and automatic training
+are managed internally. Generated sessions use lossless frame deltas to avoid
 repeating unchanged scene data and are expanded when loaded for training.
+**Allow new activities (English)** is checked by default: Gemini may propose
+new English activity names for actions described by the user. Clear it to use
+only saved activity names; a response that invents other labels remains editable
+and must be corrected or explicitly allowed before generating data. Preview lists
+new names, which enter the shared activity list only when generated examples are
+saved. Recognition requires a newly trained model with observable positive and
+negative examples. The saved routine preserves this option. New labels do not
+add simulated body movements or sensor capabilities. Gemini periods that are
+unsupported, unlabelled or invalid are omitted, with an explanation in the
+assumptions; their gaps remain unlabelled rather than negative training examples.
+Valid explicit no-activity periods are preserved. If no supported labelled
+activity remains, model generation cannot proceed. Appliance power alone cannot
+establish that someone performed an activity.
 **Generate model & try on map** automatically creates nine varied source runs
 and their virtual sensor readings, asks for a model name, trains RF + Gradient
-Boosting, then activates the comparison and starts Manual mode. No prior
-recordings or manual preparation of sensor examples are required. Each run
-includes an explicit absence control; unspecified routine gaps stay unlabelled.
+Boosting, then activates the comparison and starts Manual mode. The routine
+window hides while a loading bar over the simulator tracks completed generation,
+training, saving and optional tree-export work. The full recognition settings
+window is not opened. The model-name dialog still offers tree export; errors or
+cancelled naming restore the routine window and preserve saved examples.
+No prior recordings or manual preparation of sensor examples are required. Each run
+preserves the proposed day and appends controlled experiments: each action alone,
+cycle starts with another cycle already running in varied orders, and explicit
+departures while appliances continue. These examples reduce dependence on a fixed
+routine order, such as recognizing a dishwasher only when a washing machine is
+already running. Experiments include cold starts and short or long absence
+controls; observation history restarts at each experiment boundary. Unspecified gaps in the
+original day stay unlabelled. Supplementary experiments extend the recorded run
+beyond one day and increase training time. All frames in one source run stay in
+the same training, validation or test split. The generator records experiment
+plans, seeds and any impossible overlapping controls it skipped. Batches use a
+new simulation identity so previous recordings and models remain available.
 Training uses this generated batch and preserves older recordings.
-**Train saved source sessions & try on map** uses existing recordings.
-Disable the automatic-training option to save data only; target sessions never
-start training. The avatar remains under manual control.
+Generation uses metadata summaries to look up existing recordings, loading a
+complete recording only when reusing that exact simulation. Before training,
+the archive is loaded and fully validated once. RF, Gradient Boosting and the
+evaluation report reuse identical encoded features within that operation;
+this temporary cache is discarded afterwards. Source splits and target-data
+exclusion remain unchanged.
+To train from existing recordings or record source/target sessions, use
+**Training > Learned activity recognition…** and the recording controls below
+the map. The avatar remains under manual control.
 See [the Italian routine generator guide](docs/routine_generator_it.md) for setup,
 supported actions, and experimental limits.
 
@@ -144,7 +180,10 @@ These are recording labels; recognition still requires labelled examples and
 a trained model. Custom labels and names in saved recordings/models are also listed.
 
 The recognition window has three tabs: **Categories**, **Record sessions**, and
-**Train & evaluate**. Training uses at least three independent source simulations; target
+**Train & evaluate**. Its saved-session and model lists use cached metadata
+summaries without expanding frame-delta recordings. Changed files refresh their
+summaries; training and evaluation still load and validate complete recordings
+in a background worker. Training uses at least three independent source simulations; target
 sessions are reserved for evaluation. **Add synthetic demo sessions** offers a
 scripted trial whose results do not measure accuracy on real people. Model vote
 confidence is uncalibrated and differs from measured test accuracy.
@@ -170,6 +209,10 @@ The existing Activity Log continues to show Random Forest activity intervals.
 **Training > Compare houses…** opens a separate window with two saved CSV scenarios
 or recorded scene snapshots and one saved model. It can be used without opening
 the recognition/training window; closing either window leaves the other usable.
+Opening or refreshing the lists uses cached metadata without expanding all
+recordings or loading all model trees. **Load comparison** reads and validates
+the selected model and recorded scenes in a background worker, so changes to
+their files are picked up without reusing stale observations or trees.
 Power readings are grey and read-only: click **On** to switch the linked appliance,
 and **Sample / advance both houses** updates watts from its predefined consumption
 profile with reproducible simulated noise. Off gives 0 W when the meter is observed;

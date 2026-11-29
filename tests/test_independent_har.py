@@ -61,6 +61,28 @@ class IndependentActivityTests(unittest.TestCase):
         cls.sessions = sensor_sessions()
         cls.model = train_source(cls.sessions, "source", window_seconds=30)
 
+    def test_comparison_progress_tracks_both_algorithms_without_changing_the_learned_forest(self):
+        from har.learning import train_comparison
+
+        updates = []
+        model = train_comparison(self.sessions, "source", window_seconds=30,
+                                 progress=lambda done, total: updates.append(done / total))
+        self.assertEqual(updates[0], 0)
+        self.assertEqual(updates[-1], 1)
+        self.assertEqual(updates, sorted(updates))
+        self.assertTrue(any(0 < value < .5 for value in updates))
+        self.assertTrue(any(.5 < value < 1 for value in updates))
+        self.assertEqual(model["models"]["random_forest"]["classifiers"], self.model["classifiers"])
+        self.assertEqual(model["source_training_sessions"], self.model["source_training_sessions"])
+
+    def test_training_progress_can_cancel_before_fitting_or_publishing_a_model(self):
+        def cancel(done, total):
+            if done:
+                raise RuntimeError("Cancelled")
+
+        with self.assertRaisesRegex(RuntimeError, "Cancelled"):
+            train_source(self.sessions, "source", progress=cancel)
+
     def test_separately_learned_sensor_evidence_can_recognize_both_in_another_house(self):
         self.assertEqual(self.model["schema_version"], 2)
         self.assertEqual(self.model["kind"], "independent_category_random_forest")

@@ -168,7 +168,7 @@ class HouseComparisonPanel:
                             next(iter(self.model_choices), "")))
         self.house_choices = {}
         for session in sorted(sessions, key=lambda s: (str(s.get("created_at") or ""), s["session_id"])):
-            if session["frames"]:
+            if session.get("frame_count", len(session.get("frames", []))):
                 self.house_choices[f"Recorded scene: {session['house_label']} [{session['house_id'][:8]}]"] = ("session", session)
         root = Path(__file__).resolve().parents[2]
         paths = set((root / "houses").glob("*.csv")) | set((root / "examples" / "learned_har").glob("*.csv")) | self._added_paths
@@ -177,7 +177,7 @@ class HouseComparisonPanel:
             paths.add(Path(current).resolve())
         for path in sorted(paths):
             self.house_choices[f"CSV: {path}"] = ("csv", path)
-        source_id = next((m["source_house_id"] for m in models if m["model_id"] == self.model_choices.get(self.model.get())), None)
+        source_id = next((m.get("source_house_id") for m in models if m["model_id"] == self.model_choices.get(self.model.get())), None)
         default_a = next((choice for choice, (kind, value) in self.house_choices.items()
                           if kind == "session" and value["house_id"] == source_id), next(iter(self.house_choices), ""))
         for side, combo in self.house_combos.items():
@@ -224,7 +224,8 @@ class HouseComparisonPanel:
 
         def job():
             model = storage.load_model(model_id)
-            houses = [house_from_csv(value, catalogue) if kind == "csv" else house_from_session(value)
+            houses = [house_from_csv(value, catalogue) if kind == "csv" else
+                      house_from_session(value if "frames" in value else storage.load_session(value["session_id"]))
                       for kind, value in sources]
             return TwoHouseProbe(model, *houses, simulate_power=True)
 
@@ -535,8 +536,10 @@ class HouseComparisonWindow:
         preferred_id = (getattr(self.ctx, "har_config", None) or {}).get("model_id")
 
         def job():
-            saved_sessions = storage.list_sessions() if sessions is None else sessions
-            saved_models = storage.list_models() if models is None else models
+            # Names and scene identities need summaries only. Load comparison
+            # reads and fully validates the selected files in its own worker.
+            saved_sessions = storage.list_session_metadata() if sessions is None else sessions
+            saved_models = storage.list_model_metadata() if models is None else models
             return saved_sessions, saved_models, model_display_names(saved_models, saved_sessions)
 
         def success(result):

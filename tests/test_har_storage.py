@@ -51,6 +51,87 @@ class CategoryStorageTests(unittest.TestCase):
             "sensor_types": {"Smart Meter": ["SensorPower"], "Unclassified sensor": []},
         }
 
+    def test_display_metadata_does_not_unpack_frames_or_keep_model_trees(self):
+        session = self.session()
+        session_path = storage.save_session(session, compact=True)
+        model = {"model_id": "summary-model", "source_house_id": session["house_id"],
+                 "display_name": "Named model", "created_at": "2026-11-28T10:00:00+00:00",
+                 "labels": ["cooking"], "trees": [{"large": [1, 2, 3]}]}
+        model_path = storage.save_model(model)
+        before = {path: path.read_bytes() for path in (session_path, model_path)}
+        with patch.object(storage, "validate_session", side_effect=AssertionError("Frames decoded for the display")), \
+                patch("har.session_codec.unpack_session", side_effect=AssertionError("Frames expanded for the display")), \
+                patch.object(storage, "load_model", side_effect=AssertionError("Full model loaded for the display")):
+            sessions = storage.list_session_metadata()
+            models = storage.list_model_metadata()
+        self.assertEqual(sessions, [{"session_id": session["session_id"], "house_id": session["house_id"],
+                                     "house_label": "Kitchen A", "partition": "source", "frame_count": 3}])
+        self.assertEqual(models, [{key: model[key] for key in (
+            "model_id", "source_house_id", "display_name", "created_at")}])
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+
+    def test_one_session_can_be_loaded_fresh_by_id_and_metadata_preserves_simulation_identity(self):
+        session = self.session()
+        session["simulation_session_id"] = "independent-simulation"
+        path = storage.save_session(session, compact=True)
+        self.assertEqual(storage.list_session_metadata()[0]["simulation_session_id"], "independent-simulation")
+        loaded = storage.load_session(session["session_id"])
+        self.assertEqual(loaded, session)
+        loaded["frames"][-1]["labels"] = ["changed in memory"]
+        self.assertEqual(storage.load_session(session["session_id"]), session)
+        storage.atomic_json(path, dict(session, session_id="different-session"))
+        with self.assertRaisesRegex(ValueError, "identifier does not match"):
+            storage.load_session(session["session_id"])
+        with self.assertRaises(ValueError):
+            storage.load_session("../outside")
+
+    def test_metadata_cache_reuses_unchanged_files_and_detects_replacements_and_removals(self):
+        session = self.session()
+        session_path = storage.save_session(session, compact=True)
+        model = {"model_id": "cached-model", "display_name": "Old name"}
+        model_path = storage.save_model(model)
+        with patch.object(storage, "read_json", wraps=storage.read_json) as read:
+            first = storage.list_session_metadata()
+            storage.list_model_metadata()
+            self.assertEqual(read.call_count, 2)
+            first[0]["house_label"] = "Caller changed its copy"
+            self.assertEqual(storage.list_session_metadata()[0]["house_label"], "Kitchen A")
+            storage.list_model_metadata()
+            self.assertEqual(read.call_count, 2)
+            session["house_label"] = "Kitchen B"
+            storage.atomic_json(session_path, session)
+            self.assertEqual(storage.list_session_metadata()[0]["house_label"], "Kitchen B")
+            self.assertEqual(read.call_count, 3)
+            storage.atomic_json(model_path, dict(model, display_name="New name"))
+            self.assertEqual(storage.list_model_metadata()[0]["display_name"], "New name")
+            self.assertEqual(read.call_count, 4)
+            session_path.unlink()
+            model_path.unlink()
+            self.assertEqual(storage.list_session_metadata(), [])
+            self.assertEqual(storage.list_model_metadata(), [])
+
+    def test_metadata_is_only_an_index_and_full_loading_still_rejects_invalid_frames(self):
+        session = self.session()
+        session["frames"][1]["time_seconds"] = -1
+        path = storage.ensure_data() / "sessions" / f"{session['session_id']}.json"
+        storage.atomic_json(path, session)
+        before = path.read_bytes()
+        self.assertEqual(storage.list_session_metadata()[0]["frame_count"], 3)
+        self.assertEqual(storage.list_sessions(), [])
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_missing_metadata_directories_are_read_only_and_bad_headers_are_ignored(self):
+        self.assertEqual(storage.list_session_metadata(), [])
+        self.assertEqual(storage.list_model_metadata(), [])
+        self.assertFalse(storage.DATA_DIR.exists())
+        session = self.session()
+        folder = storage.ensure_data() / "sessions"
+        storage.atomic_json(folder / "wrong-id.json", session)
+        storage.atomic_json(folder / f"{session['session_id']}.json", dict(session, frame_encoding="unknown"))
+        storage.atomic_json(storage.DATA_DIR / "models" / "wrong-id.json", {"model_id": "another-id"})
+        self.assertEqual(storage.list_session_metadata(), [])
+        self.assertEqual(storage.list_model_metadata(), [])
+
     def test_shared_activity_names_are_optional_and_preserve_exact_label_spelling(self):
         self.assertEqual(storage.load_activity_names(), [])
         self.assertFalse(storage.DATA_DIR.exists())

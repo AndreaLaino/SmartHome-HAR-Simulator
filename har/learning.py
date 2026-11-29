@@ -287,12 +287,23 @@ def _forest_probabilities(trees, vector, output_count):
     return probabilities
 
 
-def _score(model, sessions):
+def _encoded_session(session, catalogue, window_seconds, schema_version, cache):
+    if cache is None:
+        return encode_session(session, catalogue, window_seconds, schema_version=schema_version)
+    # Include truth and reset metadata too: changed labels/experiments cannot
+    # reuse stale rows, even if a caller supplies the same session identifier.
+    key = _fingerprint([session, catalogue, float(window_seconds), schema_version])
+    if key not in cache:
+        cache[key] = encode_session(session, catalogue, window_seconds, schema_version=schema_version)
+    return cache[key]
+
+
+def _score(model, sessions, *, _encoding_cache=None):
     records = []
     for session in sessions:
         _check_dictionary(session, model["catalogue"])
-        names, rows = encode_session(session, model["catalogue"], model["window_seconds"],
-                                     schema_version=model.get("feature_schema_version", 1))
+        names, rows = _encoded_session(session, model["catalogue"], model["window_seconds"],
+                                       model.get("feature_schema_version", 1), _encoding_cache)
         if names != model["feature_names"]:
             raise ValueError("Session feature schema differs from the trained model.")
         for vector, labels in rows:
@@ -336,7 +347,7 @@ def score_predictions(labels, records):
 
 
 def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algorithm="random_forest",
-                 feature_schema_version=FEATURE_SCHEMA_VERSION):
+                 feature_schema_version=FEATURE_SCHEMA_VERSION, progress=None, _encoding_cache=None):
     """Fit on source sessions; target observations and labels are never inspected."""
     safe_identifier(source_house_id)
     if algorithm not in ALGORITHM_NAMES:
@@ -362,11 +373,21 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     training, validation, testing = source[2 * held_out:], source[:held_out], source[held_out:2 * held_out]
     catalogue = validate_catalogue(training[0]["catalogue"])
     names = FeatureEncoder(catalogue, window_seconds, schema_version=feature_schema_version).feature_names
+    activity_count = len({label for session in training for frame in session["frames"]
+                          for label in (frame.get("labels") or [])})
+    total_steps = len(training) + activity_count + 2
+
+    def advance(done):
+        if progress is not None:
+            progress(done, total_steps)
+
+    advance(0)
     rows = []
-    for session in training:
+    for index, session in enumerate(training, 1):
         _check_dictionary(session, catalogue)
-        _, encoded = encode_session(session, catalogue, window_seconds, schema_version=feature_schema_version)
+        _, encoded = _encoded_session(session, catalogue, window_seconds, feature_schema_version, _encoding_cache)
         rows.extend(encoded)
+        advance(index)
     context_columns = [index for index, name in enumerate(names)
                        if name.startswith("pir_context/") and name.endswith("/observed/latest")]
     context_samples = sum(any(vector[index] > 0 for index in context_columns) for vector, _ in rows)
@@ -398,6 +419,7 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
             weights = compute_sample_weight("balanced", y[:, column])
             estimator = GradientBoostingClassifier(**parameters).fit(x, y[:, column], sample_weight=weights)
             classifiers[label] = _export_boosting(estimator)
+        advance(len(training) + column + 1)
     model = {"schema_version": 2,
              "kind": "independent_category_random_forest" if algorithm == "random_forest" else "independent_gradient_boosting",
              "algorithm": algorithm, "hyperparameters": parameters, "sklearn_version": sklearn.__version__,
@@ -418,15 +440,22 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
              "seed": seed, "training_samples": len(rows),
              "confidence_note": "Model confidence is uncalibrated, including on another house."}
     validate_model(model)
-    model["source_validation_metrics"] = _score(model, validation)
-    model["source_test_metrics"] = _score(model, testing)
+    model["source_validation_metrics"] = _score(model, validation, _encoding_cache=_encoding_cache)
+    advance(total_steps - 1)
+    model["source_test_metrics"] = _score(model, testing, _encoding_cache=_encoding_cache)
+    advance(total_steps)
     return model
 
 
-def train_comparison(sessions, source_house_id, *, window_seconds=600, seed=42):
+def train_comparison(sessions, source_house_id, *, window_seconds=600, seed=42, progress=None, _encoding_cache=None):
     """Fit a reproducible pair with the same source-only split and inputs."""
-    models = {algorithm: train_source(sessions, source_house_id, window_seconds=window_seconds,
-                                     seed=seed, algorithm=algorithm) for algorithm in ALGORITHM_NAMES}
+    models = {}
+    encoding_cache = {} if _encoding_cache is None else _encoding_cache
+    for index, algorithm in enumerate(ALGORITHM_NAMES):
+        update = (lambda done, total, index=index: progress(index + done / total, len(ALGORITHM_NAMES))) \
+                 if progress is not None else None
+        models[algorithm] = train_source(sessions, source_house_id, window_seconds=window_seconds,
+                                         seed=seed, algorithm=algorithm, progress=update, _encoding_cache=encoding_cache)
     primary = models["random_forest"]
     model = {field: copy.deepcopy(primary[field]) for field in _SHARED_FIELDS}
     model.update(schema_version=3, kind=COMPARISON_KIND, model_id=uuid4().hex,
@@ -439,10 +468,11 @@ def train_comparison(sessions, source_house_id, *, window_seconds=600, seed=42):
     return validate_model(model)
 
 
-def evaluate_model(model, sessions):
+def evaluate_model(model, sessions, *, _encoding_cache=None):
     validate_model(model)
     if model["kind"] == COMPARISON_KIND:
-        reports = {algorithm: evaluate_model(child, sessions) for algorithm, child in model["models"].items()}
+        reports = {algorithm: evaluate_model(child, sessions, _encoding_cache=_encoding_cache)
+                   for algorithm, child in model["models"].items()}
         return {"model_id": model["model_id"], "source_house_id": model["source_house_id"],
                 "kind": COMPARISON_KIND, "algorithms": reports,
                 "source_training_sessions": model["source_training_sessions"],
@@ -481,7 +511,7 @@ def evaluate_model(model, sessions):
             if _observation_fingerprint(session) in source_traces:
                 raise ValueError("A target session copies source observations. Record it independently.")
             target.append(session)
-    report = _score(model, target)
+    report = _score(model, target, _encoding_cache=_encoding_cache)
     report.update({"model_id": model["model_id"], "source_house_id": source_id,
                    "feature_schema_version": model.get("feature_schema_version", 1),
                    "pir_context_training_samples": model.get("pir_context_training_samples", 0),
@@ -490,6 +520,6 @@ def evaluate_model(model, sessions):
                    "target_independent_sessions": len({session.get("simulation_session_id", session["session_id"]) for session in target}),
                    "scope": "synthetic" if ("scripted-synthetic" in model.get("training_provenance", [])
                                               or any(session.get("provenance") == "scripted-synthetic" for session in target)) else "human-labelled",
-                   "source_test": _score(model, source_test),
+                   "source_test": _score(model, source_test, _encoding_cache=_encoding_cache),
                    "note": "Only labelled frames are scored; unlabelled frames supply temporal context. Target data is never used to train."})
     return report

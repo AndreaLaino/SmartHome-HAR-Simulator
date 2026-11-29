@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import activity
 from har import storage
-from har.features import FeatureEncoder
+from har.features import FEATURE_SCHEMA_VERSION, FeatureEncoder
 from har.learning import (
     ALGORITHM_NAMES, COMPARISON_KIND, _export_boosting, evaluate_model,
     predict_vector, train_comparison, validate_model,
@@ -43,6 +43,60 @@ class HARComparisonTests(unittest.TestCase):
         partitions = [set(rf[key]) for key in (
             "source_training_sessions", "source_validation_sessions", "source_test_sessions")]
         self.assertTrue(all(not first & second for i, first in enumerate(partitions) for second in partitions[i + 1:]))
+
+    def test_training_shares_source_encodings_and_matches_uncached_independent_models(self):
+        from har.learning import train_source
+        from har.features import encode_session
+
+        cache = {}
+        with patch("har.learning.encode_session", wraps=encode_session) as encode:
+            shared = train_comparison(self.sessions, "source", window_seconds=30, _encoding_cache=cache)
+        self.assertEqual(encode.call_count, 5)
+        self.assertEqual({call.args[0]["session_id"] for call in encode.call_args_list},
+                         {session["session_id"] for session in self.sessions[:-1]})
+        for algorithm in ALGORITHM_NAMES:
+            uncached = train_source(self.sessions, "source", window_seconds=30, algorithm=algorithm)
+            for key in ("classifiers", "feature_names", "labels", "source_training_sessions",
+                        "source_validation_sessions", "source_test_sessions", "source_validation_metrics", "source_test_metrics"):
+                self.assertEqual(shared["models"][algorithm][key], uncached[key], (algorithm, key))
+
+    def test_evaluation_cache_detects_changed_target_readings_and_truth_with_the_same_identifier(self):
+        from har.features import encode_session
+
+        cache = {}
+        original = evaluate_model(self.model, self.sessions, _encoding_cache=cache)
+        with patch("har.learning.encode_session", wraps=encode_session) as encode:
+            self.assertEqual(evaluate_model(self.model, self.sessions, _encoding_cache=cache), original)
+            encode.assert_not_called()
+            changed = copy.deepcopy(self.sessions)
+            frame = changed[-1]["frames"][0]
+            frame["labels"] = ["eating"] if frame["labels"] != ["eating"] else ["relaxing"]
+            frame["sensor_states"]["new-console-meter"]["consumption"] = [177]
+            actual = evaluate_model(self.model, changed, _encoding_cache=cache)
+            self.assertEqual(encode.call_count, 1)
+        self.assertEqual(actual, evaluate_model(self.model, changed))
+
+    def test_encoding_cache_includes_window_schema_catalogue_and_experiment_resets(self):
+        from har.features import encode_session
+        from har.learning import _encoded_session
+
+        session, cache = copy.deepcopy(self.sessions[0]), {}
+        dictionary = session["catalogue"]
+        with patch("har.learning.encode_session", wraps=encode_session) as encode:
+            first = _encoded_session(session, dictionary, 30, 1, cache)
+            self.assertIs(_encoded_session(session, dictionary, 30, 1, cache), first)
+            _encoded_session(session, dictionary, 60, 1, cache)
+            _encoded_session(session, dictionary, 30, FEATURE_SCHEMA_VERSION, cache)
+            changed_dictionary = copy.deepcopy(dictionary)
+            changed_dictionary["device_categories"]["Device_Extra"] = "An extra observable channel."
+            _encoded_session(session, changed_dictionary, 30, 1, cache)
+            self.assertEqual(encode.call_count, 4)
+            session["generator"] = {"source_batch": {"version": 2, "supplementary_episodes": [
+                {"control_start_seconds": session["frames"][-1]["time_seconds"]}]}}
+            reset = _encoded_session(session, dictionary, 30, 1, cache)
+            self.assertEqual(encode.call_count, 5)
+        self.assertGreater(first[1][-1][0][-1], 0)
+        self.assertEqual(reset[1][-1][0][-1], 0)
 
     def test_target_mutations_cannot_change_either_trained_classifier(self):
         sessions = copy.deepcopy(self.sessions)

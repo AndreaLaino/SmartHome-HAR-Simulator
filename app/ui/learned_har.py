@@ -631,7 +631,7 @@ class LearnedHARWindow:
         self.status.set(f"Added {len(sessions)} synthetic demo sessions. The current house and active model are unchanged.")
 
     def refresh_data(self, *, sessions=None, models=None):
-        self.sessions = self.storage.list_sessions() if sessions is None else sessions
+        self.sessions = self.storage.list_session_metadata() if sessions is None else sessions
         self.source_houses.clear()
         for session in self.sessions:
             house_id, label = _session_house(session)
@@ -642,7 +642,7 @@ class LearnedHARWindow:
         if self.source.get() not in self.source_houses:
             self.source.set(choices[0] if choices else "")
         selected_id = self.model_choices.get(self.model.get())
-        models = self.storage.list_models() if models is None else models
+        models = self.storage.list_model_metadata() if models is None else models
         self.model_names = model_display_names(models, self.sessions)
         self.model_choices = {name: identifier for identifier, name in self.model_names.items()}
         self.model_combo.configure(values=list(self.model_choices))

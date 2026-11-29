@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 import re
 import tempfile
@@ -250,13 +251,19 @@ def list_sessions() -> list[dict]:
     sessions = []
     for path in sorted((ensure_data() / "sessions").glob("*.json")):
         try:
-            session = validate_session(read_json(path))
-            if path.stem != session["session_id"]:
-                continue
-            sessions.append(session)
+            sessions.append(load_session(path.stem))
         except (OSError, ValueError, TypeError):
             continue
     return sessions
+
+
+def load_session(session_id: str) -> dict:
+    """Read and fully validate one recording, expanding lossless deltas if present."""
+    identifier = safe_identifier(session_id)
+    session = validate_session(read_json(Path(DATA_DIR) / "sessions" / f"{identifier}.json"))
+    if session["session_id"] != identifier:
+        raise ValueError("Session identifier does not match its file")
+    return session
 
 
 def save_model(model: dict) -> Path:
@@ -285,3 +292,57 @@ def list_models() -> list[dict]:
         except (OSError, ValueError, TypeError):
             continue
     return result
+
+
+@lru_cache(maxsize=512)
+def _file_metadata(filename: str, kind: str, signature: tuple) -> dict:
+    """Cache small summaries; the file signature invalidates replaced/edited files."""
+    path = Path(filename)
+    data = read_json(path)
+    if kind == "sessions":
+        if data.get("schema_version") != 1 or not isinstance(data.get("frames"), list):
+            raise ValueError("Invalid HAR session header")
+        if safe_identifier(data.get("session_id")) != path.stem:
+            raise ValueError("Session identifier does not match its file")
+        validate_house_config({"house_id": data.get("house_id"), "house_label": data.get("house_label")})
+        if data.get("partition") not in ("source", "target"):
+            raise ValueError("Session partition must be source or target")
+        from har.catalogue import validate_catalogue
+        from har.session_codec import ENCODING
+
+        validate_catalogue(data.get("catalogue"))
+        if "frame_encoding" in data and data["frame_encoding"] != ENCODING:
+            raise ValueError("Unsupported HAR frame encoding")
+        fields = ("session_id", "simulation_session_id", "house_id", "house_label", "partition", "created_at")
+        summary = {key: data[key] for key in fields if key in data and not isinstance(data[key], (dict, list))}
+        summary["frame_count"] = len(data["frames"])
+        return summary
+    if safe_identifier(data.get("model_id")) != path.stem:
+        raise ValueError("Model identifier does not match its file")
+    fields = ("model_id", "source_house_id", "source_house_label", "display_name", "created_at")
+    return {key: data[key] for key in fields if key in data and not isinstance(data[key], (dict, list))}
+
+
+def _list_metadata(kind: str) -> list[dict]:
+    result = []
+    for path in sorted((Path(DATA_DIR) / kind).glob("*.json")):
+        try:
+            info = path.stat()
+            signature = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+            result.append(dict(_file_metadata(str(path.absolute()), kind, signature)))
+        except (OSError, ValueError, TypeError):
+            continue
+    return result
+
+
+def list_session_metadata() -> list[dict]:
+    """List headers/counts without expanding or validating observation frames.
+
+    These are display summaries; training/evaluation must load full sessions.
+    """
+    return _list_metadata("sessions")
+
+
+def list_model_metadata() -> list[dict]:
+    """List model names and identities without keeping trees in the UI cache."""
+    return _list_metadata("models")

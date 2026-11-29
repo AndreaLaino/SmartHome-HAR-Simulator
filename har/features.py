@@ -220,8 +220,27 @@ class FeatureEncoder:
 
 def encode_session(session, catalogue, window_seconds, *, schema_version=FEATURE_SCHEMA_VERSION):
     encoder = FeatureEncoder(catalogue, window_seconds, schema_version=schema_version)
+    generator = session.get("generator")
+    batch = generator.get("source_batch") if isinstance(generator, dict) else None
+    resets = set()
+    if isinstance(batch, dict) and batch.get("version") == 2:
+        # Supplementary source experiments start with a fresh scene, just like
+        # Manual after Reset. Keep their source group together for splitting,
+        # while preventing one experiment's past from entering the next one.
+        episodes = batch.get("supplementary_episodes", [])
+        if not isinstance(episodes, list) or any(not isinstance(episode, dict) for episode in episodes):
+            raise ValueError("Invalid source experiment metadata.")
+        for episode in episodes:
+            stamp = episode.get("control_start_seconds")
+            if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp) or stamp < 0:
+                raise ValueError("Invalid source experiment reset timestamp.")
+            resets.add(stamp)
+        if not resets <= {frame["time_seconds"] for frame in session.get("frames", [])}:
+            raise ValueError("A source experiment reset does not match an observation.")
     rows = []
     for frame in session.get("frames", []):
+        if frame["time_seconds"] in resets:
+            encoder = FeatureEncoder(catalogue, window_seconds, schema_version=schema_version)
         vector = encoder.update(frame)
         if frame.get("labels") is not None:
             rows.append((vector, list(frame["labels"])))

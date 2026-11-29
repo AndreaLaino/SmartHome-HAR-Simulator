@@ -4,6 +4,7 @@ from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -206,7 +207,12 @@ class RoutineTests(unittest.TestCase):
             original_start = next(frame for frame in session["frames"] if frame["time_seconds"] == CONTROL_SECONDS)
             self.assertIsNone(original_start["labels"])
             self.assertEqual(original_start["sensor_states"]["pir-a"]["state"], [])
-            self.assertEqual(session["frames"][-1]["time_seconds"], CONTROL_SECONDS + 86400)
+            metadata = session["generator"]["source_batch"]
+            self.assertEqual(metadata["routine_end_seconds"], CONTROL_SECONDS + 86400)
+            self.assertTrue(any(frame["time_seconds"] == metadata["routine_end_seconds"]
+                                for frame in session["frames"]))
+            self.assertEqual(session["frames"][-1]["time_seconds"],
+                             metadata["supplementary_episodes"][-1]["end_seconds"])
         model = train_comparison(sessions, "source-house")
         self.assertEqual(model["labels"], ["cooking"])
         split_ids = [set(model[field]) for field in
@@ -308,23 +314,255 @@ class RoutineTests(unittest.TestCase):
                 generate_session(plan(), scene(), self.catalogue, **options)
 
 
+class SourceCycleRobustnessTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from har.learning import train_comparison
+
+        cls.catalogue = default_catalogue()
+        cls.runtime = {
+            "devices": [Device("first-machine", 50, 50, "Washing_Machine", 500, 0, 0, 500),
+                        Device("second-machine", 250, 50, "Dishwasher", 1800, 0, 0, 1800)],
+            "sensors": [Sensor("first-meter", 50, 50, "Smart Meter", 0, 5000, 1, 0,
+                               associated_device="first-machine"),
+                        Sensor("second-meter", 250, 50, "Smart Meter", 0, 5000, 1, 0,
+                               associated_device="second-machine")],
+            "walls": [], "doors": [],
+            "rooms": [SimpleNamespace(room_type="Laundry", polygon=[(0, 0), (100, 0), (100, 100), (0, 100)]),
+                      SimpleNamespace(room_type="Kitchen", polygon=[(200, 0), (300, 0), (300, 100), (200, 100)])],
+            "har_config": {"house_id": "cycle-source", "house_label": "Source", "model_id": None},
+        }
+        # Arbitrary labels deliberately carry no "washing" vocabulary.
+        cls.plan = {"schema_version": 1, "name": "Two sequential cycles", "periods": [
+            {"start": "19:00", "end": "19:12", "labels": ["alpha"], "mode": "start_cycle",
+             "category": "Device_Cleaning", "device_type": "Washing_Machine", "cycle_minutes": 60},
+            {"start": "19:12", "end": "19:24", "labels": ["beta"], "mode": "start_cycle",
+             "category": "Device_Cleaning", "device_type": "Dishwasher", "cycle_minutes": 60},
+        ]}
+        cls.sessions = list(generate_source_sessions(cls.plan, cls.runtime, cls.catalogue,
+                                                     seed=42, sample_seconds=120))
+        cls.model = train_comparison(cls.sessions, "cycle-source", window_seconds=600, seed=42)
+
+    def test_each_action_occurs_alone_and_with_another_running_cycle_without_changing_the_original_day(self):
+        from har.features import latest
+
+        for session in self.sessions:
+            configurations = {"alpha": set(), "beta": set()}
+            unattended = False
+            for frame in session["frames"]:
+                states = tuple(latest(frame["sensor_states"][name], "consumption", 0) > 0
+                               for name in ("first-meter", "second-meter"))
+                for label in frame.get("labels") or []:
+                    configurations[label].add(states)
+                unattended |= frame.get("labels") == [] and any(states)
+            self.assertTrue({(True, False), (True, True)} <= configurations["alpha"])
+            self.assertTrue({(False, True), (True, True)} <= configurations["beta"])
+            self.assertTrue(unattended)
+            metadata = session["generator"]["source_batch"]
+            self.assertEqual(metadata["version"], 2)
+            self.assertEqual(metadata["original_plan"], validate_plan(self.plan, self.catalogue))
+            self.assertEqual(metadata["skipped_episodes"], [])
+            self.assertTrue(all(frame["time_seconds"] > metadata["routine_end_seconds"]
+                                for frame in session["frames"]
+                                if frame["time_seconds"] >= metadata["supplementary_episodes"][0]["control_start_seconds"]))
+
+    def test_trained_models_recognize_independently_started_cycles_and_reverse_order(self):
+        from datetime import datetime, timedelta
+        from consumption_profiles import get_device_consumption
+        from har.features import FeatureEncoder
+        from har.learning import predict_vector
+
+        epoch = datetime(2000, 1, 1)
+        cases = (({"first-machine": 0}, 300, "alpha"),
+                 ({"second-machine": 0}, 300, "beta"),
+                 ({"first-machine": 0, "second-machine": 900}, 960, "beta"),
+                 ({"second-machine": 0, "first-machine": 900}, 960, "alpha"))
+        for starts, end, expected in cases:
+            encoder = FeatureEncoder(self.model["catalogue"], 600,
+                                     schema_version=self.model["feature_schema_version"])
+            for seconds in range(0, end + 1, 30):
+                frame = deepcopy(self.sessions[0]["frames"][0])
+                frame["time_seconds"] = seconds
+                for meter, device, kind in (("first-meter", "first-machine", "Washing_Machine"),
+                                            ("second-meter", "second-machine", "Dishwasher")):
+                    watts = get_device_consumption(device, kind, epoch + timedelta(seconds=seconds),
+                        {device: (epoch + timedelta(seconds=starts[device]), kind)}, add_random_noise=False
+                    ) if device in starts and seconds >= starts[device] else 0.0
+                    frame["sensor_states"][meter] = {"consumption": [watts]}
+                vector = encoder.update(frame)
+            for algorithm, model in self.model["models"].items():
+                with self.subTest(starts=starts, expected=expected, algorithm=algorithm):
+                    self.assertEqual(predict_vector(model, vector)["activities"], [expected])
+
+    def test_short_generation_stops_exactly_at_the_requested_time_and_has_a_distinct_identity(self):
+        short = generate_session(self.plan, self.runtime, self.catalogue, sample_seconds=120, stop_seconds=253)
+        self.assertEqual([frame["time_seconds"] for frame in short["frames"]], [0, 120, 240, 253])
+        longer = generate_session(self.plan, self.runtime, self.catalogue, sample_seconds=120, stop_seconds=300)
+        self.assertNotEqual(short["simulation_session_id"], longer["simulation_session_id"])
+        for stop in (0, -1, 86401, True, 2.5):
+            with self.subTest(stop=stop), self.assertRaises(ValueError):
+                generate_session(self.plan, self.runtime, self.catalogue, stop_seconds=stop)
+
+    def test_experiment_histories_restart_and_include_cold_and_warm_positive_examples(self):
+        observed = {"alpha": set(), "beta": set()}
+        for session in self.sessions:
+            names, rows = encode_session(session, self.catalogue, 600)
+            column = names.index("observed_window_seconds")
+            by_time = {frame["time_seconds"]: vector for frame, (vector, _labels) in
+                       zip((frame for frame in session["frames"] if frame.get("labels") is not None), rows)}
+            for episode in session["generator"]["source_batch"]["supplementary_episodes"]:
+                if episode["kind"] != "isolated-action":
+                    continue
+                label = episode["plan"]["periods"][0]["labels"][0]
+                elapsed = by_time[episode["start_seconds"]][column]
+                self.assertEqual(elapsed, min(600, episode["control_seconds"]))
+                observed[label].add(elapsed)
+        self.assertEqual(observed, {"alpha": {0, 300, 600}, "beta": {0, 300, 600}})
+        for stamp in (float("nan"), -1, True, "0", 1.2345):
+            changed = deepcopy(self.sessions[0])
+            changed["generator"]["source_batch"]["supplementary_episodes"][0]["control_start_seconds"] = stamp
+            with self.subTest(stamp=stamp), self.assertRaises(ValueError):
+                encode_session(changed, self.catalogue, 600)
+
+    def test_impossible_overlapping_controls_are_reported_without_inventing_an_appliance(self):
+        runtime = deepcopy(self.runtime)
+        runtime["devices"] = runtime["devices"][:1]
+        runtime["sensors"] = runtime["sensors"][:1]
+        value = deepcopy(self.plan)
+        value["periods"][1].update(start="21:00", end="21:12", device_type="Washing_Machine")
+        session = next(generate_source_sessions(value, runtime, self.catalogue, sample_seconds=120))
+        metadata = session["generator"]["source_batch"]
+        self.assertEqual(len(metadata["skipped_episodes"]), 2)
+        self.assertTrue(all("overlap" in skipped["reason"] for skipped in metadata["skipped_episodes"]))
+        self.assertTrue(all(len(frame["devices"]) == 1 for frame in session["frames"]))
+        storage.validate_session(session)
+
+
 class GeminiRoutineTests(unittest.TestCase):
-    def test_invalid_idle_proposal_is_preserved_without_changing_its_truth_or_selecting_objects(self):
+    def test_new_activity_policy_preserves_existing_labels_and_returns_ordered_new_names(self):
+        from har.routine_llm import validate_activity_policy
+
+        value = plan()
+        value["periods"][0]["labels"] = ["cucinare", "baking bread", "baking bread"]
+        value["periods"][2]["labels"] = ["reading", "baking bread"]
+        prepared = validate_plan(value, default_catalogue())
+        original = deepcopy(prepared)
+        self.assertEqual(validate_activity_policy(prepared, ["cucinare", "relaxing"]),
+                         ["baking bread", "reading"])
+        self.assertEqual(prepared, original)
+        self.assertEqual(validate_activity_policy(prepared,
+            ["cucinare", "relaxing", "baking bread", "reading"], allow_new_activities=False), [])
+        with self.assertRaises(ValueError):
+            validate_activity_policy(prepared, ["cucinare", "relaxing"], allow_new_activities=False)
+
+    def test_new_activity_policy_accepts_a_new_english_label_without_registering_a_proposal(self):
+        value = plan()
+        value["periods"] = value["periods"][:1]
+        value["periods"][0]["labels"] = ["baking bread"]
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(value)}]}}]}
+        with patch("har.routine_llm.requests.post", return_value=response) as post, \
+                patch("har.storage.register_activity_names") as register:
+            result = suggest_plan("Bake bread with the oven.", scene(), default_catalogue(), api_key="SECRET",
+                                  activity_names=["cooking"], allow_new_activities=True)
+        self.assertEqual(result["plan"]["periods"][0]["labels"], ["baking bread"])
+        self.assertNotIn("SECRET", json.dumps(result))
+        register.assert_not_called()
+        post.assert_called_once()
+
+    def test_existing_only_activity_policy_rejects_novel_response_and_preserves_editable_plan(self):
+        value = plan()
+        value["periods"] = value["periods"][:1]
+        value["periods"][0]["labels"] = ["baking bread"]
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(value)}]}}]}
+        with patch("har.routine_llm.requests.post", return_value=response) as post, \
+                patch("har.storage.register_activity_names") as register, \
+                self.assertRaises(InvalidRoutineProposal) as caught:
+            suggest_plan("Bake bread with the oven.", scene(), default_catalogue(), api_key="SECRET",
+                         activity_names=["cooking"], allow_new_activities=False)
+        self.assertEqual(caught.exception.plan, value)
+        self.assertNotIn("SECRET", str(caught.exception))
+        register.assert_not_called()
+        post.assert_called_once()
+
+    def test_existing_only_activity_policy_requires_saved_names_before_network_request(self):
+        with patch("har.routine_llm.requests.post") as post, \
+                patch("har.storage.register_activity_names") as register, self.assertRaises(ValueError):
+            suggest_plan("Cook with the oven.", scene(), default_catalogue(), api_key="SECRET",
+                         activity_names=[], allow_new_activities=False)
+        post.assert_not_called()
+        register.assert_not_called()
+
+    def test_invalid_idle_period_is_skipped_without_inventing_truth_or_selecting_objects(self):
         invalid = plan()
         invalid["periods"][-1].update(mode="idle", category=None)
         response = Mock(status_code=200)
         response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
             "parts": [{"text": json.dumps(invalid)}]}}]}
-        with patch("har.routine_llm.requests.post", return_value=response) as post, \
-                self.assertRaises(InvalidRoutineProposal) as caught:
-            suggest_plan("Relax while watching TV.", scene(), default_catalogue(), api_key="SECRET")
-        self.assertEqual(caught.exception.plan, invalid)
-        self.assertEqual(caught.exception.plan["periods"][-1]["labels"], ["relaxing"])
-        self.assertEqual(caught.exception.plan["periods"][-1]["mode"], "idle")
-        self.assertNotIn("SECRET", str(caught.exception))
+        with patch("har.routine_llm.requests.post", return_value=response) as post:
+            result = suggest_plan("Relax while watching TV.", scene(), default_catalogue(), api_key="SECRET")
+        self.assertEqual(result["plan"]["periods"], validate_plan(plan(), default_catalogue())["periods"][:-1])
+        self.assertEqual(invalid["periods"][-1]["labels"], ["relaxing"])
+        self.assertEqual(invalid["periods"][-1]["mode"], "idle")
+        self.assertIn("relaxing", result["skipped_periods"][0])
+        self.assertIn("idle cannot label", result["skipped_periods"][0])
+        self.assertNotIn("SECRET", json.dumps(result))
         with self.assertRaisesRegex(ValueError, "idle cannot label"):
-            validate_plan(caught.exception.plan, default_catalogue())
+            validate_plan(invalid, default_catalogue())
         post.assert_called_once()
+
+    def test_unknown_null_and_unavailable_actions_are_omitted_and_leave_unlabelled_gaps(self):
+        value = plan()
+        value["periods"][2].update(mode="unknown", category=None, labels=["working"])
+        value["periods"][-1]["labels"] = None
+        value["periods"].append({"start": "21:00", "end": "22:00", "labels": ["sleeping"],
+                                  "mode": "use", "category": "Device_Bed", "device_type": "Bed"})
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(value)}]}}]}
+        with patch("har.routine_llm.requests.post", return_value=response) as post:
+            result = suggest_plan("Cook, work, relax and sleep.", scene(), default_catalogue(), api_key="SECRET")
+        self.assertEqual(len(result["plan"]["periods"]), 2)
+        self.assertEqual(len(result["skipped_periods"]), 3)
+        self.assertIn("working", " ".join(result["plan"]["assumptions"]))
+        self.assertEqual(result["new_activity_names"], ["cooking"])
+        session = generate_session(result["plan"], scene(), default_catalogue(), sample_seconds=300)
+        self.assertIsNone(at(session, "17:00")["labels"])
+        self.assertIsNone(at(session, "20:00")["labels"])
+        self.assertIsNone(at(session, "21:00")["labels"])
+        self.assertEqual(at(session, "09:00")["labels"], [])
+        post.assert_called_once()
+
+    def test_a_proposal_with_no_supported_activity_cannot_create_a_model(self):
+        value = plan()
+        for period in value["periods"]:
+            period.update(mode="unknown", category=None, labels=None)
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(value)}]}}]}
+        with patch("har.routine_llm.requests.post", return_value=response), \
+                self.assertRaisesRegex(InvalidRoutineProposal, "No supported labelled activities") as caught:
+            suggest_plan("Unsupported actions", scene(), default_catalogue(), api_key="SECRET")
+        self.assertEqual(caught.exception.plan, value)
+
+    def test_skipping_an_overlapping_period_preserves_other_truth_and_only_leaves_real_gaps_unlabelled(self):
+        value = plan()
+        value["periods"].insert(1, {"start": "07:10", "end": "07:30", "labels": ["overlapping_work"],
+                                     "mode": "use", "category": "Device_Computer"})
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(value)}]}}]}
+        with patch("har.routine_llm.requests.post", return_value=response):
+            result = suggest_plan("A day", scene(), default_catalogue(), api_key="SECRET")
+        self.assertEqual(result["plan"]["periods"], validate_plan(plan(), default_catalogue())["periods"])
+        self.assertEqual(len(result["skipped_periods"]), 1)
+        self.assertIn("overlapping_work", result["skipped_periods"][0])
+        session = generate_session(result["plan"], scene(), default_catalogue(), sample_seconds=300)
+        self.assertEqual(at(session, "07:10")["labels"], ["cooking"])
+        self.assertIsNone(at(session, "07:25")["labels"])
 
     def test_generation_schema_avoids_state_explosion_from_bounds_and_category_enums(self):
         def serve(_url, **request):
@@ -355,22 +593,33 @@ class GeminiRoutineTests(unittest.TestCase):
         self.assertEqual(result["plan"], validate_plan(plan(), default_catalogue()))
         post.assert_called_once()
 
-    def test_local_validation_still_rejects_values_outside_the_simplified_schema(self):
+    def test_bad_generated_periods_are_skipped_but_manual_validation_remains_strict(self):
         cases = []
         for field, value in (("cycle_minutes", -1), ("cycle_minutes", 1441),
                              ("category", "Unknown_Category"), ("start", "25:00"), ("mode", "invented")):
             invalid = plan()
             invalid["periods"][0][field] = value
             cases.append(invalid)
-        for periods in ([], [plan()["periods"][0]] * 201):
-            cases.append(dict(plan(), periods=periods))
-        cases.append(dict(plan(), schema_version=2))
         for invalid in cases:
             response = Mock(status_code=200)
             response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
                 "parts": [{"text": json.dumps(invalid)}]}}]}
             with self.subTest(invalid=invalid["periods"][:1]), \
-                    patch("har.routine_llm.requests.post", return_value=response), self.assertRaises(ValueError):
+                    patch("har.routine_llm.requests.post", return_value=response):
+                result = suggest_plan("A day", scene(), default_catalogue(), api_key="SECRET")
+                self.assertEqual(result["plan"]["periods"], validate_plan(plan(), default_catalogue())["periods"][1:])
+                self.assertEqual(len(result["skipped_periods"]), 1)
+                with self.assertRaises(ValueError):
+                    validate_plan(invalid, default_catalogue())
+
+    def test_invalid_plan_headers_and_collections_remain_errors(self):
+        for invalid in (dict(plan(), periods=[]), dict(plan(), periods=[plan()["periods"][0]] * 201),
+                        dict(plan(), schema_version=2), dict(plan(), assumptions="invalid")):
+            response = Mock(status_code=200)
+            response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+                "parts": [{"text": json.dumps(invalid)}]}}]}
+            with self.subTest(invalid=invalid), patch("har.routine_llm.requests.post", return_value=response), \
+                    self.assertRaises(InvalidRoutineProposal):
                 suggest_plan("A day", scene(), default_catalogue(), api_key="SECRET")
 
     def test_http_400_distinguishes_invalid_keys_from_schema_errors_without_exposing_secrets(self):
