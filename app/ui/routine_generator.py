@@ -23,17 +23,39 @@ from har.routines import (
 from har.runtime import current_runtime
 
 
+def _load_training_archive(house_id, selected_sources):
+    sessions = []
+    for metadata in storage.list_session_metadata():
+        session_id = metadata["session_id"]
+        is_target = metadata["partition"] == "target" and metadata["house_id"] != house_id
+        if session_id not in selected_sources and not is_target:
+            # Evaluation still checks archive identities for simulation overlap.
+            sessions.append(metadata)
+            continue
+        try:
+            sessions.append(storage.load_session(session_id))
+        except (OSError, ValueError, TypeError):
+            # Match archive loading: skip unreadable entries. The caller checks
+            # that every selected source session was loaded successfully.
+            continue
+    return sessions
+
+
 class RoutineGeneratorWindow:
     def __init__(self, ctx):
         self.ctx = ctx
         self.catalogue = load_catalogue()
         self._jobs = queue.Queue()
         self._progress_updates = queue.Queue()
+        self._diagnostic_updates = queue.Queue()
         self._cancelled = threading.Event()
         self._busy = False
         self._closed = False
         self._success = None
         self._loading_window = None
+        self._diagnostic_box = None
+        self._input_diagnostics = None
+        self._diagnostic_plan = None
         self.progress = tk.DoubleVar(master=ctx.window, value=0)
         self.export_trees = tk.BooleanVar(master=ctx.window, value=False)
         self.planning = {"provider": "manual"}
@@ -44,11 +66,17 @@ class RoutineGeneratorWindow:
         self.window.protocol("WM_DELETE_WINDOW", self.close)
         self.window.columnconfigure(0, weight=1)
         self.window.rowconfigure(2, weight=1)
-        ttk.Label(self.window, text=(
+        header = ttk.Frame(self.window, padding=10)
+        header.grid(row=0, column=0, sticky="ew")
+        self.house_heading = ttk.Label(header, font="TkHeadingFont", wraplength=850)
+        self.house_heading.pack(fill="x", pady=(0, 4))
+        self._refresh_house_heading()
+        self.window.bind("<FocusIn>", self._refresh_house_heading)
+        ttk.Label(header, text=(
             "Describe one person's day → review the routine → generate and activate a model for the current house.\n"
             "You can write in English or Italian. Generated routine text is in English.\n"
             "Examples and virtual sensor readings are generated automatically. Gaps remain unlabelled."),
-            wraplength=850, padding=10).grid(row=0, column=0, sticky="ew")
+            wraplength=850).pack(fill="x")
         settings = ttk.Frame(self.window, padding=(10, 0))
         settings.grid(row=1, column=0, sticky="ew")
         settings.columnconfigure(1, weight=1)
@@ -79,9 +107,10 @@ class RoutineGeneratorWindow:
         self.preview_note.insert("1.0", "Open Preview to review object assignments and assumptions.")
         self.preview_note.configure(state="disabled")
         self.preview_note.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        self.preview = ttk.Treeview(preview, columns=("time", "labels", "object", "mode"), show="headings")
+        self.preview = ttk.Treeview(preview, columns=("time", "labels", "object", "mode", "time_policy"), show="headings")
         for key, title, width in (("time", "Time", 130), ("labels", "True activities", 200),
-                                  ("object", "Object in this house", 250), ("mode", "Action", 120)):
+                             ("object", "Object in this house", 250), ("mode", "Action", 120),
+                             ("time_policy", "Time restriction", 135)):
             self.preview.heading(key, text=title)
             self.preview.column(key, width=width, minwidth=75)
         self.preview.grid(row=1, column=0, sticky="nsew")
@@ -152,6 +181,12 @@ class RoutineGeneratorWindow:
         loading.protocol("WM_DELETE_WINDOW", self.close)
         ttk.Progressbar(loading, variable=self.progress, maximum=100, mode="determinate",
                         length=360).pack(padx=24, pady=24)
+        # Build the complete modal layout before mapping it, keeping its geometry
+        # stable while the diagnostic text and main map are updated.
+        self._diagnostic_box = ScrolledText(loading, height=7, width=76, wrap="word")
+        self._diagnostic_box.pack(padx=24, pady=(0, 20), fill="both")
+        self._diagnostic_box.insert("1.0", "Checking source training inputs before fitting…")
+        self._diagnostic_box.configure(state="disabled")
         apply_theme_tree(loading, "light")
         loading.update_idletasks()
         x = self.ctx.window.winfo_rootx() + max(0, (self.ctx.window.winfo_width() - loading.winfo_width()) // 2)
@@ -162,6 +197,7 @@ class RoutineGeneratorWindow:
 
     def _finish_loading(self, *, restore=False):
         loading, self._loading_window = self._loading_window, None
+        self._diagnostic_box = None
         if loading is not None:
             if loading.grab_current() == loading:
                 loading.grab_release()
@@ -176,11 +212,51 @@ class RoutineGeneratorWindow:
             raise RuntimeError("Model preparation cancelled.")
         self._progress_updates.put(value)
 
+    def _apply_input_diagnostics(self, report):
+        from har.observability import format_input_diagnostics
+
+        self._input_diagnostics = report
+        # Refresh Preview on demand. Rewriting its withdrawn Text widget while
+        # the loading modal owns focus can stall Tk's macOS event loop.
+        if self._diagnostic_box is not None:
+            self._diagnostic_box.configure(state="normal")
+            self._diagnostic_box.delete("1.0", tk.END)
+            self._diagnostic_box.insert("1.0", format_input_diagnostics(report, limit=3))
+            self._diagnostic_box.configure(state="disabled")
+        self.ctx.window.update_idletasks()
+
+    def _report_input_diagnostics(self, report):
+        # Render the nonblocking warning before the worker starts fitting trees.
+        if self._closed:
+            raise RuntimeError("Model preparation cancelled.")
+        if threading.current_thread() is threading.main_thread():
+            self._apply_input_diagnostics(report)
+            return
+        displayed = threading.Event()
+        self._diagnostic_updates.put((report, displayed))
+        while not displayed.wait(.1):
+            if self._cancelled.is_set():
+                raise RuntimeError("Model preparation cancelled.")
+        if self._cancelled.is_set():
+            raise RuntimeError("Model preparation cancelled.")
+
+    def _active_house_name(self):
+        name = self.ctx.har_config.get("house_label", "House")
+        filename = getattr(self.ctx, "current_file", None)
+        if name == "House" and filename:
+            return Path(filename).stem
+        return name
+
+    def _refresh_house_heading(self, _event=None):
+        text = f"Active house: {self._active_house_name()}"
+        if not getattr(self.ctx, "current_file", None):
+            text += " (unsaved)"
+        if self.house_heading.cget("text") != text:
+            self.house_heading.configure(text=text)
+
     def _scene(self):
         scene = deepcopy(current_runtime(self.ctx))
-        config = scene["har_config"]
-        if config.get("house_label") == "House" and getattr(self.ctx, "current_file", None):
-            config["house_label"] = Path(self.ctx.current_file).stem
+        scene["har_config"]["house_label"] = self._active_house_name()
         return scene
 
     def _plan(self):
@@ -227,19 +303,28 @@ class RoutineGeneratorWindow:
             if action == "start_cycle":
                 action += f" ({period['cycle_minutes']:g} min)"
             self.preview.insert("", "end", values=(f"{period['start']}–{period['end']}", labels,
-                                                   obj.name if obj is not None else "—", action))
+                                                   obj.name if obj is not None else "—", action,
+                                                   "Only these hours" if period["time_policy"] == "strict" else "Flexible habit"))
         assumptions = "\n".join(plan["assumptions"]) or "No additional assumptions."
         if new_names:
             assumptions += "\nNew activities to register when examples are saved: " + ", ".join(new_names)
         self.preview_note.configure(state="normal")
         self.preview_note.delete("1.0", tk.END)
-        self.preview_note.insert("1.0", assumptions + "\nOnly PIR, Weight and linked Smart Meter observations are simulated; "
+        self.preview_note.insert("1.0", assumptions + "\nPIR, Weight, linked Smart Meter and synthetic Temperature observations are simulated; "
                                  "positions jump between object centres. Review whether your sensors cover these objects.\n"
+                                 "New models also use the simulated clock. Times are flexible habits unless marked 'strict'; "
+                                 "explicit limits apply only within their allowed hours. Set Start hour in Manual, "
+                                 "or Start time in Compare houses.\n"
                                  f"Automatic training creates {SOURCE_RUN_COUNT} source runs: start/end variation up to "
                                  "15 minutes, duration variation up to 20% (maximum 15 minutes), and compatible object "
                                  "choices. Each run also includes isolated actions, varied preceding cycles and explicit "
                                  "departures, with cold starts and varied absence controls. These supplementary experiments "
-                                 "extend beyond the original day and increase training time.")
+                                 "extend beyond the original day and increase training time. Flexible action experiments "
+                                 "cover different hours throughout the day; strict activities stay inside their allowed windows.")
+        if self._input_diagnostics is not None and self._diagnostic_plan == plan:
+            from har.observability import format_input_diagnostics
+
+            self.preview_note.insert("end", "\n\n" + format_input_diagnostics(self._input_diagnostics))
         self.preview_note.configure(state="disabled")
         if select_preview:
             self.tabs.select(2)
@@ -273,10 +358,9 @@ class RoutineGeneratorWindow:
     def propose(self):
         from har.routine_llm import suggest_plan
 
+        self._refresh_house_heading()
         description = self.description.get("1.0", "end-1c")
         api_key, model = self.api_key.get(), self.model.get().strip()
-        if not api_key.strip():
-            raise ValueError("Enter a Gemini API key or set GEMINI_API_KEY. The local example needs no key.")
         scene, catalogue = self._scene(), deepcopy(self.catalogue)
         activities = storage.load_activity_names()
         allow_new = self.allow_new_activities.get()
@@ -297,7 +381,9 @@ class RoutineGeneratorWindow:
                                           model=model, activity_names=activities, allow_new_activities=allow_new), success)
 
     def generate(self):
+        self._input_diagnostics = None
         plan = self.validate()
+        self._diagnostic_plan = deepcopy(plan)
         scene, catalogue = self._scene(), deepcopy(self.catalogue)
         seed, sample = int(self.seed.get()), int(self.sample_seconds.get())
         partition, planning = self.partition.get(), deepcopy(self.planning)
@@ -372,6 +458,7 @@ class RoutineGeneratorWindow:
                             "RF + Gradient Boosting training and activation will follow automatically.")
 
     def train_saved(self):
+        self._input_diagnostics = self._diagnostic_plan = None
         house_id = self.ctx.har_config["house_id"]
         self._worker(lambda: (storage.list_session_metadata(), storage.list_model_metadata()),
                      lambda data: self._train_and_try(house_id, *data))
@@ -414,7 +501,7 @@ class RoutineGeneratorWindow:
             from har.learning import train_comparison, evaluate_model
 
             self._report_progress(20)
-            current_sessions = storage.list_sessions()
+            current_sessions = _load_training_archive(house_id, selected_sources)
             validate_model_name(chosen_name, model_display_names(storage.list_model_metadata(), current_sessions).values())
             training_sessions = [session for session in current_sessions
                                  if session["session_id"] in selected_sources
@@ -424,6 +511,7 @@ class RoutineGeneratorWindow:
             encoding_cache = {}
             model = train_comparison(training_sessions, house_id, window_seconds=600, seed=42,
                                      progress=lambda done, total: self._report_progress(20 + 60 * done / total),
+                                     on_diagnostics=self._report_input_diagnostics,
                                      _encoding_cache=encoding_cache)
             model["source_house_label"] = source_label
             model["display_name"] = chosen_name
@@ -525,6 +613,15 @@ class RoutineGeneratorWindow:
             return
         while True:
             try:
+                report, displayed = self._diagnostic_updates.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._apply_input_diagnostics(report)
+            finally:
+                displayed.set()
+        while True:
+            try:
                 value = self._progress_updates.get_nowait()
             except queue.Empty:
                 break
@@ -568,10 +665,13 @@ def open_routine_generator(ctx):
     if existing is not None and existing.window.winfo_exists():
         if not existing._busy:
             existing.window.deiconify()
+            existing._refresh_house_heading()
         elif existing._loading_window is not None:
             existing._loading_window.lift()
             return existing
         existing.window.lift()
+        if not existing._busy and existing._input_diagnostics is not None:
+            existing._preview_selected()
         return existing
     result = RoutineGeneratorWindow(ctx)
     ctx._routine_generator_window = result

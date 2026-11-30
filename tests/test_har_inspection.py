@@ -215,12 +215,32 @@ class SimulatedAppliancePowerTests(unittest.TestCase):
         self.assertEqual(p.frames["A"][-1]["sensor_states"]["source_kitchen_power"]["consumption"], [0])
         p.set_device_on("A", "source_oven", True)
         p.step()
-        self.assertEqual(p.power_states["A"]["source_oven"]["start_seconds"], 240)
+        self.assertEqual(p.power_states["A"]["source_oven"]["start_seconds"], 210)
         p.reset()
         self.assertTrue(p.power_states["A"]["source_oven"]["on"])
         self.assertIsNone(p.time_seconds)
         p.step()
         self.assertEqual(p.readings["A"]["source_kitchen_power", "consumption"], preview)
+
+    def test_switching_on_after_samples_starts_the_profile_at_the_switch_time(self):
+        from datetime import datetime
+
+        sessions = demo_sessions(sessions_per_house=3)
+        p = self.make_probe(house_from_session(sessions[0]), house_from_session(sessions[-1]))
+        for side, states in p.power_states.items():
+            for device in states:
+                p.set_device_on(side, device, False)
+        p.step()
+        p.step(300)
+        with patch("consumption_profiles.get_device_consumption", return_value=100) as consumption:
+            p.set_device_on("A", "source_oven", True)
+            self.assertEqual(p.power_states["A"]["source_oven"]["start_seconds"], 300)
+            p.step(900)
+        calls = [call for call in consumption.call_args_list if call.args[0] == "source_oven"]
+        self.assertEqual(calls[-1].args[2], datetime(2000, 1, 1, 0, 20))
+        self.assertEqual(calls[-1].args[3]["source_oven"][0], datetime(2000, 1, 1, 0, 5))
+        p.set_device_on("A", "source_oven", True)
+        self.assertEqual(p.power_states["A"]["source_oven"]["start_seconds"], 300)
 
     def test_missing_meter_does_not_stop_appliance_and_zero_is_a_valid_observation(self):
         p = self.make_probe()

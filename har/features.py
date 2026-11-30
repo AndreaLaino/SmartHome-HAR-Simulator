@@ -11,6 +11,7 @@ from collections import defaultdict
 
 from har.catalogue import categories_for, category_name
 from models import is_fixture
+from har.temporal import CLOCK_FEATURES, TIME_SCHEMA_VERSION, clock_features
 
 
 ROOMS = ("unknown", "kitchen", "livingroom", "bedroom", "bathroom", "office", "hallway", "diningroom", "laundry", "other")
@@ -46,7 +47,7 @@ def _room_at(obj, rooms):
 
 
 def primitive_names(catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
-    if type(schema_version) is not int or schema_version not in (1, FEATURE_SCHEMA_VERSION):
+    if type(schema_version) is not int or schema_version not in (1, FEATURE_SCHEMA_VERSION, TIME_SCHEMA_VERSION):
         raise ValueError("Unsupported HAR feature schema version.")
     names = []
     for category in sorted(catalogue["device_categories"]):
@@ -83,6 +84,7 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
     """Aggregate current readings by category, with a frozen source schema."""
     pools = defaultdict(list)
     device_power = defaultdict(list)
+    fixture_loads = defaultdict(list)
     observations = frame.get("sensor_states", {})
     rooms = frame.get("rooms", [])
     for sensor in frame.get("sensors", []):
@@ -96,8 +98,12 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
             reading = "consumption" if measurement == "power" else "state"
             value = latest(data, reading)
             # An explicit missing meter sample overrides any cached sensor value.
-            if value is None and (measurement != "power" or sensor["name"] not in observations):
+            if value is None and ((measurement != "power" and reading not in data)
+                                  or sensor["name"] not in observations):
                 value = number(sensor.get(reading), None)
+            if measurement == "weight" and sensor.get("associated_device"):
+                fixture_loads[sensor["associated_device"]].append(
+                    None if value is None else float(value > number(sensor.get("min_val"))))
             key = f"sensor/{category}"
             pools[f"{key}/available"].append(1.0)
             pools[f"{key}/observed"].append(float(value is not None))
@@ -122,6 +128,9 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
         # Electrical state is measured load, never the simulator's actuator state.
         # Passive-object occupancy continues to follow its associated load sensor.
         occupancy = number(device.get("state"), None) if passive else None
+        if passive and device["name"] in fixture_loads:
+            loads = [value for value in fixture_loads[device["name"]] if value is not None]
+            occupancy = max(loads) if loads else None
         state = (occupancy > 0 if occupancy is not None else None) if passive else (power > 0 if power is not None else None)
         rated = max(number(device.get("power")), number(device.get("max_consumption")))
         for category in _known_categories(device, "device", catalogue):
@@ -179,18 +188,29 @@ class FeatureEncoder:
         self.feature_names = [f"{name}/{stat}" for name in self.names
                               for stat in ("latest", "mean", "changes", "age_since_change")]
         self.feature_names.append("observed_window_seconds")
+        if schema_version >= TIME_SCHEMA_VERSION:
+            self.feature_names.extend(CLOCK_FEATURES)
         self.history = []
         self.last_change = []
+        self._changes_before_latest = []
 
     def update(self, frame):
+        clock = clock_features(frame) if self.schema_version >= TIME_SCHEMA_VERSION else None
         now = number(frame.get("time_seconds"), -1)
         if now < 0 or (self.history and now < self.history[-1][0]):
             raise ValueError("Observation timestamps must be finite, nonnegative and ordered.")
         values = primitives(frame, self.catalogue, schema_version=self.schema_version)
-        if not self.history:
+        repeated = bool(self.history) and now == self.history[-1][0]
+        if repeated:
+            self.last_change = list(self._changes_before_latest)
+            previous = self.history[-2][1] if len(self.history) > 1 else None
+        else:
+            self._changes_before_latest = list(self.last_change)
+            previous = self.history[-1][1] if self.history else None
+        if previous is None:
             self.last_change = [now] * len(values)
         else:
-            for index, (before, after) in enumerate(zip(self.history[-1][1], values)):
+            for index, (before, after) in enumerate(zip(previous, values)):
                 if abs(before - after) > 1e-9:
                     self.last_change[index] = now
         # Repeated callbacks at one instant replace, rather than lengthen, history.
@@ -215,6 +235,8 @@ class FeatureEncoder:
             vector.extend((value, means[column] / elapsed if elapsed else value, changes[column],
                            min(self.window_seconds, now - self.last_change[column])))
         vector.append(elapsed)
+        if clock is not None:
+            vector.extend(clock)
         return vector
 
 
@@ -223,7 +245,7 @@ def encode_session(session, catalogue, window_seconds, *, schema_version=FEATURE
     generator = session.get("generator")
     batch = generator.get("source_batch") if isinstance(generator, dict) else None
     resets = set()
-    if isinstance(batch, dict) and batch.get("version") == 2:
+    if isinstance(batch, dict) and batch.get("version") in (2, 3, 4):
         # Supplementary source experiments start with a fresh scene, just like
         # Manual after Reset. Keep their source group together for splitting,
         # while preventing one experiment's past from entering the next one.

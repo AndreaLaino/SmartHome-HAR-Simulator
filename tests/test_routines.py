@@ -101,8 +101,8 @@ class RoutineTests(unittest.TestCase):
         self.assertEqual(outside["sensor_states"]["meter"]["consumption"], [0])
         self.assertEqual(cooking["sensor_states"]["pir-a"]["state"], [1])
         self.assertGreater(cooking["sensor_states"]["meter"]["consumption"][0], 0)
-        self.assertEqual(cooking["sensor_states"]["temp"]["state"], [])
-        self.assertIsNone(cooking["sensors"][-1]["state"])
+        self.assertEqual(cooking["sensor_states"]["temp"]["state"], [20])
+        self.assertEqual(cooking["sensors"][-1]["state"], 20)
         self.assertEqual(resting["sensor_states"]["weight"]["state"], [100])
         self.assertEqual(next(obj for obj in resting["devices"] if obj["name"] == "seat")["state"], 1)
         self.assertIn("Device_Cooking", cooking["pir_context"]["coverage"]["pir-a"])
@@ -219,6 +219,42 @@ class RoutineTests(unittest.TestCase):
                      ("source_training_sessions", "source_validation_sessions", "source_test_sessions")]
         self.assertEqual(len(set.union(*split_ids)), SOURCE_RUN_COUNT)
         self.assertTrue(all(not a & b for index, a in enumerate(split_ids) for b in split_ids[index + 1:]))
+
+    def test_strict_seating_only_routine_generates_independent_runs_within_the_allowed_slot(self):
+        runtime = {"devices": [Fixture("chair", 0, 0, "Chair")],
+                   "sensors": [Sensor("load", 0, 0, "Weight", 0, 1, 1, 0, associated_device="chair")],
+                   "rooms": [], "walls": [], "doors": [],
+                   "har_config": {"house_id": "strict-home", "house_label": "Strict"}}
+        value = {"schema_version": 1, "name": "Breakfast", "periods": [
+            {"start": "07:30", "end": "08:00", "labels": ["breakfast"], "mode": "use",
+             "category": "Device_Seating", "device_type": "Chair", "time_policy": "strict"}]}
+        sessions = list(generate_source_sessions(value, runtime, self.catalogue, sample_seconds=300))
+        self.assertEqual(len(sessions), SOURCE_RUN_COUNT)
+        self.assertEqual(len({session["simulation_session_id"] for session in sessions}), SOURCE_RUN_COUNT)
+        timings = set()
+        for session in sessions:
+            metadata = session["generator"]["source_batch"]
+            self.assertEqual(metadata["original_plan"], validate_plan(value, self.catalogue))
+            period = session["generator"]["plan"]["periods"][0]
+            timings.add((period["start"], period["end"]))
+            for frame in session["frames"]:
+                if frame.get("labels") == ["breakfast"]:
+                    self.assertTrue(27000 <= frame["clock_seconds"] < 28800)
+        self.assertGreater(len(timings), 1)
+
+    def test_source_group_identity_changes_when_observed_appliance_profiles_change(self):
+        from consumption_profiles import get_device_consumption
+
+        value = plan()
+        value["periods"] = value["periods"][:1]
+        original = next(generate_source_sessions(value, scene(), self.catalogue, sample_seconds=300))
+        with patch("consumption_profiles.get_device_consumption",
+                   side_effect=lambda *args, **kwargs: 2 * get_device_consumption(*args, **kwargs)):
+            changed = next(generate_source_sessions(value, scene(), self.catalogue, sample_seconds=300))
+        self.assertNotEqual(original["frames"], changed["frames"])
+        self.assertNotEqual(original["simulation_session_id"], changed["simulation_session_id"])
+        self.assertEqual(original["generator"]["plan"], changed["generator"]["plan"])
+        self.assertEqual(original["generator"]["seed"], changed["generator"]["seed"])
 
     def test_source_batch_is_reproducible_and_labels_do_not_change_observations_or_grouping(self):
         first = list(generate_source_sessions(plan(), scene(), self.catalogue, sample_seconds=300))
@@ -359,7 +395,7 @@ class SourceCycleRobustnessTests(unittest.TestCase):
             self.assertTrue({(False, True), (True, True)} <= configurations["beta"])
             self.assertTrue(unattended)
             metadata = session["generator"]["source_batch"]
-            self.assertEqual(metadata["version"], 2)
+            self.assertEqual(metadata["version"], 4)
             self.assertEqual(metadata["original_plan"], validate_plan(self.plan, self.catalogue))
             self.assertEqual(metadata["skipped_episodes"], [])
             self.assertTrue(all(frame["time_seconds"] > metadata["routine_end_seconds"]
@@ -439,6 +475,18 @@ class SourceCycleRobustnessTests(unittest.TestCase):
 
 
 class GeminiRoutineTests(unittest.TestCase):
+    def test_suggestion_requires_a_categorized_object_before_sending_request(self):
+        runtime = scene()
+        unclassified = runtime["devices"][0]
+        unclassified.categories = []
+        for objects in ([], [unclassified]):
+            runtime["devices"] = objects
+            with self.subTest(has_uncategorized_object=bool(objects)), \
+                    patch("har.routine_llm.requests.post") as post:
+                with self.assertRaisesRegex(ValueError, "active house has no usable objects"):
+                    suggest_plan("A day", runtime, default_catalogue(), api_key="SECRET")
+                post.assert_not_called()
+
     def test_new_activity_policy_preserves_existing_labels_and_returns_ordered_new_names(self):
         from har.routine_llm import validate_activity_policy
 
@@ -666,13 +714,15 @@ class GeminiRoutineTests(unittest.TestCase):
         self.assertLessEqual(len(str(caught.exception)), 1000)
 
     def test_request_uses_schema_and_minimal_house_context_and_validates_response(self):
+        runtime = scene()
+        runtime["devices"].append(Device("uncategorized", 70, 0, "Custom", 10, 0, 0, 10))
         response = Mock(status_code=200)
         response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
             "parts": [{"text": json.dumps(plan())}]}}]}
         for description in ("A student cooks at seven.", "Alle 07:00 preparo il caffè, poi esco di casa.",
                             "Alle 07:00 preparo il caffè, then I leave the house."):
             with self.subTest(description=description), patch("har.routine_llm.requests.post", return_value=response) as post:
-                result = suggest_plan(description, scene(), default_catalogue(), api_key="SECRET",
+                result = suggest_plan(description, runtime, default_catalogue(), api_key="SECRET",
                                       activity_names=["cucinare"])
             self.assertEqual(result["plan"]["name"], "Student")
             request = post.call_args.kwargs
@@ -681,6 +731,8 @@ class GeminiRoutineTests(unittest.TestCase):
             context = json.loads(request["json"]["contents"][0]["parts"][0]["text"])
             self.assertEqual(context["description"], description)
             self.assertEqual(context["existing_activity_names"], ["cucinare"])
+            self.assertEqual([obj["type"] for obj in context["available_objects"]], ["Oven", "Computer", "Chair"])
+            self.assertNotIn("Casa A", json.dumps(context))
             self.assertNotIn("source-house", json.dumps(context))
             self.assertNotIn("sensor_states", context)
             self.assertIn("responseJsonSchema", request["json"]["generationConfig"])

@@ -335,6 +335,60 @@ class TemperatureModelTests(unittest.TestCase):
         self.assertEqual(zero, 20.0)
         self.assertEqual(negative, 20.0)
 
+    def test_heating_and_cooling_follow_elapsed_time_independently_of_update_step(self):
+        def curve(step_minutes, csv_target=None):
+            thermometer = make_temperature_sensor(20.0)
+            oven = make_oven()
+            state = {}
+            checkpoints = []
+            with patch.object(sensor, "get_replay_temperature", return_value=csv_target):
+                for on, minutes in ((1, 10), (1, 20), (0, 30), (0, 120)):
+                    oven.state = on
+                    for _ in range(round(minutes / step_minutes)):
+                        thermometer.state = sensor.compute_temperature(
+                            thermometer, 0, step_minutes, active_devices=[oven], runtime_state=state)
+                    checkpoints.append(thermometer.state)
+            return checkpoints, state
+
+        for target in (None, 25.0):
+            expected, expected_state = curve(1, target)
+            for step in (.25, .5, 2, 5, 10):
+                with self.subTest(csv_target=target, step=step):
+                    actual, state = curve(step, target)
+                    self.assertEqual(actual, expected)
+                    self.assertAlmostEqual(state["TEMP_SIM_MIN"]["t_test"], 180)
+                    for key in ("TEMP_DEVICE_HEAT", "TEMP_DEVICE_OFFSET", "TEMP_CSV_BASELINE"):
+                        if key in expected_state and "t_test" in expected_state[key]:
+                            self.assertAlmostEqual(state[key]["t_test"], expected_state[key]["t_test"], places=12)
+
+    def test_long_elapsed_interval_is_fully_integrated_instead_of_losing_minutes(self):
+        oven = make_oven()
+        one_step, many_steps = make_temperature_sensor(20), make_temperature_sensor(20)
+        one_state, many_state = {}, {}
+        one_step.state = sensor.compute_temperature(one_step, 0, 240, active_devices=[oven],
+                                                     runtime_state=one_state, allow_replay=False)
+        for _ in range(240):
+            many_steps.state = sensor.compute_temperature(many_steps, 0, 1, active_devices=[oven],
+                                                          runtime_state=many_state, allow_replay=False)
+        self.assertEqual(one_step.state, many_steps.state)
+        self.assertEqual(one_state["TEMP_SIM_MIN"]["t_test"], 240)
+
+    def test_zero_delta_keeps_configured_precision_and_later_thermal_state_unchanged(self):
+        thermometer = make_temperature_sensor(20.123)
+        oven = make_oven()
+        state = {}
+        with patch.object(sensor, "get_replay_temperature", return_value=None):
+            initial = sensor.compute_temperature(thermometer, 0, 0, active_devices=[oven], runtime_state=state)
+            self.assertEqual(initial, 20.123)
+            thermometer.state = sensor.compute_temperature(thermometer, 0, 10, active_devices=[oven], runtime_state=state)
+            before = {name: dict(state[name]) for name in ("TEMP_DEVICE_HEAT", "TEMP_DEVICE_OFFSET", "TEMP_SIM_MIN")}
+            oven.state = 0
+            for _ in range(4):
+                result = sensor.compute_temperature(thermometer, 0, 0, active_devices=[oven], runtime_state=state)
+                self.assertEqual(result, thermometer.state)
+            for name, values in before.items():
+                self.assertEqual(state[name], values)
+
     def test_temperature_honors_configured_sensor_bounds(self):
         bounded = Sensor("bounded", 0, 0, "Temperature", 18, 26, 0.1, 22.0)
         with patch.object(sensor, "get_replay_temperature", return_value=35.0):

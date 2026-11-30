@@ -73,9 +73,26 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         sessions = deepcopy(self.sessions)
         for session in sessions:
             for frame in session["frames"]:
-                frame["sensors"].append({"name": "probe-temperature", "type": "Temperature", "x": 0, "y": 0,
-                                         "min_val": 0, "max_val": 100, "state": 20, "categories": ["Sensor_Temperature"]})
+                frame["sensors"].append({"name": "probe-flow", "type": "Water Flow", "x": 0, "y": 0,
+                                         "min_val": 0, "max_val": 100, "state": 20, "categories": ["Sensor_WaterFlow"]})
+                frame["sensor_states"]["probe-flow"] = {"state": [20]}
+                frame["sensors"].append({"name": "probe-temperature", "type": "Temperature", "x": 80, "y": 80,
+                                         "min_val": 0, "max_val": 100, "state": 20,
+                                         "associated_device": frame["devices"][0]["name"],
+                                         "categories": ["Sensor_Temperature"]})
                 frame["sensor_states"]["probe-temperature"] = {"state": [20]}
+                frame["sensors"].append({"name": "ambient-temperature", "type": "Temperature", "x": 0, "y": 100,
+                                         "min_val": 0, "max_val": 100, "state": 20,
+                                         "categories": ["Sensor_Temperature"]})
+                frame["sensor_states"]["ambient-temperature"] = {"state": [20]}
+                frame["devices"].append({"name": "temperature-only-appliance", "type": "Oven", "x": 10, "y": 100,
+                                         "power": 1000, "min_consumption": 0, "max_consumption": 1000,
+                                         "categories": ["Device_Cooking"]})
+                frame["sensors"].append({"name": "temperature-only", "type": "Temperature", "x": 10, "y": 100,
+                                         "min_val": 0, "max_val": 100, "state": 20,
+                                         "associated_device": "temperature-only-appliance",
+                                         "categories": ["Sensor_Temperature"]})
+                frame["sensor_states"]["temperature-only"] = {"state": [20]}
             storage.save_session(session)
         return open_house_comparison(self.ctx, sessions=sessions, models=[self.model])
 
@@ -134,13 +151,13 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         self.wait()
         identifier = self.panel.house_choices[self.panel.house_variables["B"].get()][1]["session_id"]
         changed = storage.load_session(identifier)
-        changed["frames"][-1]["sensor_states"]["probe-temperature"]["state"] = [31]
+        changed["frames"][-1]["sensor_states"]["probe-flow"]["state"] = [31]
         path = storage.save_session(changed, compact=True)
         model = dict(self.model, display_name="Updated saved model")
         storage.save_model(model)
         self.load_probe()
         self.assertEqual(self.panel.probe.model["display_name"], "Updated saved model")
-        self.assertEqual(self.panel.probe.readings["B"]["probe-temperature", "state"], 31)
+        self.assertEqual(self.panel.probe.readings["B"]["probe-flow", "state"], 31)
         original = self.panel.probe
         changed["frames"][-1]["sensor_states"] = "invalid observations"
         storage.atomic_json(path, changed)
@@ -148,6 +165,28 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         self.wait()
         self.assertIs(self.panel.probe, original)
         self.assertIn("sensor_states must be an object", self.ui.status.get())
+
+    def test_start_time_rolls_over_at_midnight_and_changes_require_an_explicit_reset(self):
+        panel = self.panel
+        panel.start_hour.set("23:59")
+        panel.step_seconds.set("120")
+        self.load_probe()
+        panel.advance()
+        self.assertEqual(panel.probe.frames["A"][-1]["clock_seconds"], 86340)
+        panel.advance()
+        self.assertEqual(panel.probe.frames["A"][-1]["clock_seconds"], 60)
+        self.assertIn("00:01", panel.clock.get())
+        panel.start_hour.set("25:00")
+        self.ui._safe(panel.reset)
+        self.assertIn("HH:MM", self.ui.status.get())
+        self.assertEqual(len(panel.probe.frames["A"]), 2)
+        panel.start_hour.set("12:30")
+        with self.assertRaisesRegex(ValueError, "Start time changed"):
+            panel.advance()
+        panel.reset()
+        panel.advance()
+        self.assertEqual(panel.probe.frames["A"][-1]["clock_seconds"], 45000)
+        self.assertEqual(panel.probe.report()["start_clock_seconds"], 45000)
 
     def edit_value(self, side, iid, text, *, confirm=True, editable=True):
         tree = self.panel.sensor_trees[side]
@@ -186,10 +225,12 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         self.pump()
 
     def test_sensor_edits_predictions_truth_metrics_and_reset_preserve_open_house(self):
+        self.assertEqual(self.panel.predictions.heading("score", "text"), "Model score*")
+        self.assertIn("before explicit time limits", self.panel.label_note.cget("text"))
         before = deepcopy((self.ctx.har_config, self.ctx.read_sensors, self.ctx.read_devices))
         self.load_probe()
         panel = self.panel
-        row = next((iid, row) for iid, row in panel.channel_rows["B"].items() if row["sensor"] == "probe-temperature")
+        row = next((iid, row) for iid, row in panel.channel_rows["B"].items() if row["sensor"] == "probe-flow")
         self.edit_value("B", row[0], "0")
         self.assertEqual(panel.sensor_trees["B"].item(row[0], "values")[3:5], ("0", "Yes"))
         panel.advance()
@@ -218,7 +259,7 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
     def test_inline_value_click_away_focus_out_escape_and_validation(self):
         self.load_probe()
         panel = self.panel
-        iid, row = next((iid, row) for iid, row in panel.channel_rows["A"].items() if row["sensor"] == "probe-temperature")
+        iid, row = next((iid, row) for iid, row in panel.channel_rows["A"].items() if row["sensor"] == "probe-flow")
         key = row["sensor"], row["key"]
         self.edit_value("A", iid, "123.45678901234567", confirm=False)
         panel.summary_label.event_generate("<ButtonPress-1>", x=3, y=3)
@@ -252,12 +293,13 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
     def test_model_changes_keep_current_values_missing_flags_and_truth_but_reset_history(self):
         self.load_probe()
         panel = self.panel
-        a_iid = next(iid for iid, row in panel.channel_rows["A"].items() if row["sensor"] == "probe-temperature")
-        b_iid = next(iid for iid, row in panel.channel_rows["B"].items() if row["sensor"] == "probe-temperature")
+        a_iid = next(iid for iid, row in panel.channel_rows["A"].items() if row["sensor"] == "probe-flow")
+        b_iid = next(iid for iid, row in panel.channel_rows["B"].items() if row["sensor"] == "probe-flow")
         self.edit_value("A", a_iid, "0")
         self.edit_value("B", b_iid, "")
         panel.probe.set_device_on("A", "source_oven", True)
         panel.probe.set_power_observed("B", "target_kitchen_power", False)
+        panel.probe.set_temperature_observed("B", "probe-temperature", False)
         panel._refresh_power_rows()
         panel.truth_vars["A"].set("cooking")
         panel.idle_vars["B"].set(True)
@@ -282,11 +324,16 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         self.assertEqual(panel.probe.model["model_id"], "other-comparison")
         self.assertEqual(panel.probe.model["window_seconds"], 120)
         for side in ("A", "B"):
-            self.assertEqual({key: value for key, value in panel.probe.readings[side].items() if key[1] != "consumption"},
-                             {key: value for key, value in original.readings[side].items() if key[1] != "consumption"})
+            self.assertEqual({key: value for key, value in panel.probe.readings[side].items()
+                              if key[1] != "consumption" and not panel.probe.temperature_simulated(side, key[0])},
+                             {key: value for key, value in original.readings[side].items()
+                              if key[1] != "consumption" and not original.temperature_simulated(side, key[0])})
             self.assertEqual({key: value["on"] for key, value in panel.probe.power_states[side].items()},
                              {key: value["on"] for key, value in original.power_states[side].items()})
         self.assertEqual(panel.probe.power_observed, original.power_observed)
+        self.assertEqual(panel.probe.temperature_observed, original.temperature_observed)
+        self.assertEqual(panel.probe.readings["A"]["probe-temperature", "state"], 20)
+        self.assertIsNone(panel.probe.readings["B"]["probe-temperature", "state"])
         self.assertEqual(panel.probe.readings["A"]["source_kitchen_power", "consumption"], panel.probe._device_watts("A", "source_oven", 0, {"on": True, "start_seconds": 0}))
         self.assertEqual(panel.probe.readings["A"][row[1]["sensor"], "state"], 1)
         self.assertEqual(panel.sensor_trees["A"].item(a_iid, "values")[3:5], ("0", "Yes"))
@@ -302,6 +349,56 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         self.wait()
         self.assertEqual(panel.probe.model["model_id"], self.model["model_id"])
         self.assertEqual(panel.probe.readings, expected)
+
+    def test_temperature_is_readonly_and_shares_switches_while_availability_remains_independent(self):
+        self.load_probe()
+        panel = self.panel
+        tree = panel.sensor_trees["A"]
+        iid, row = next((iid, row) for iid, row in panel.channel_rows["A"].items()
+                        if row["sensor"] == "probe-temperature")
+        power_iid = next(iid for iid, item in panel.channel_rows["A"].items()
+                         if item["linked_device"] == row["linked_device"] and item["key"] == "consumption")
+        device = panel.probe.temperature_links["A"][row["sensor"]]
+        panel.probe.set_device_on("A", device, False)
+        panel._refresh_power_rows()
+        self.assertIn("generated_temperature", tree.item(iid, "tags"))
+        self.assertEqual(tree.item(iid, "values")[6], "☐")
+        self.edit_value("A", iid, "99", editable=False)
+        self.assertIn("read-only", self.ui.status.get())
+        self.click_control("A", iid, "on")
+        self.assertEqual(tree.item(iid, "values")[6], "☑")
+        self.assertEqual(tree.item(power_iid, "values")[6], "☑")
+        baseline = panel.probe.readings["A"][row["sensor"], "state"]
+        panel.step_seconds.set("60")
+        for _ in range(11):
+            panel.advance()
+        heated = panel.probe.readings["A"][row["sensor"], "state"]
+        self.assertGreater(heated, baseline)
+        self.assertEqual(tree.item(iid, "values")[3], f"{heated:g}")
+        self.click_control("A", iid, "observed")
+        self.assertIsNone(panel.probe.readings["A"][row["sensor"], "state"])
+        self.assertEqual(tree.item(iid, "values")[3:5], ("—", "No"))
+        self.assertTrue(panel.probe.power_observed["A"][panel.channel_rows["A"][power_iid]["sensor"]])
+        panel.advance()
+        self.click_control("A", iid, "observed")
+        self.assertGreaterEqual(panel.probe.readings["A"][row["sensor"], "state"], heated)
+        self.click_control("A", power_iid, "on")
+        self.assertEqual(tree.item(iid, "values")[6], "☐")
+        cooling_from = panel.probe.readings["A"][row["sensor"], "state"]
+        # The shared thermal model retains appliance and room heat after Off.
+        # Check eventual cooling rather than erasing that physical inertia.
+        panel.step_seconds.set("600")
+        for _ in range(12):
+            panel.advance()
+        self.assertLess(panel.probe.readings["A"][row["sensor"], "state"], cooling_from)
+        ambient_iid = next(iid for iid, item in panel.channel_rows["A"].items()
+                           if item["sensor"] == "ambient-temperature")
+        self.assertEqual(tree.item(ambient_iid, "values")[6], "—")
+        self.edit_value("A", ambient_iid, "99", editable=False)
+        self.click_control("A", ambient_iid, "observed")
+        self.assertIsNone(panel.probe.readings["A"]["ambient-temperature", "state"])
+        self.click_control("A", ambient_iid, "observed")
+        self.assertIsNotNone(panel.probe.readings["A"]["ambient-temperature", "state"])
 
     def test_binary_cells_convert_finite_nonzero_values_to_one_and_preserve_missing(self):
         self.load_probe()
@@ -328,9 +425,25 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
                 self.assertEqual(panel.probe.readings["A"][key], 1)
                 editor.event_generate("<Escape>")
                 self.pump()
-        numeric_iid, numeric_row = next((iid, row) for iid, row in panel.channel_rows["A"].items() if row["sensor"] == "probe-temperature")
+        numeric_iid, numeric_row = next((iid, row) for iid, row in panel.channel_rows["A"].items() if row["sensor"] == "probe-flow")
         self.edit_value("A", numeric_iid, "0.25")
         self.assertEqual(panel.probe.readings["A"][numeric_row["sensor"], numeric_row["key"]], .25)
+
+    def test_temperature_can_switch_an_appliance_without_a_power_meter(self):
+        self.load_probe()
+        panel = self.panel
+        iid = next(iid for iid, row in panel.channel_rows["A"].items() if row["sensor"] == "temperature-only")
+        device = "temperature-only-appliance"
+        self.assertFalse(any(row["linked_device"] == device and row["key"] == "consumption"
+                             for row in panel.channel_rows["A"].values()))
+        self.click_control("A", iid, "on")
+        self.assertTrue(panel.probe.power_states["A"][device]["on"])
+        panel.step_seconds.set("300")
+        panel.advance()
+        initial = panel.probe.readings["A"]["temperature-only", "state"]
+        panel.advance()
+        self.assertGreater(panel.probe.readings["A"]["temperature-only", "state"], initial)
+        self.assertEqual(panel.truth_vars["A"].get(), "")
 
     def test_power_checkbox_readonly_watts_follow_profile_and_meter_availability_is_independent(self):
         self.load_probe()
@@ -374,7 +487,7 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         self.load_probe()
         panel = self.panel
         for side in ("A", "B"):
-            iid = next(iid for iid, row in panel.channel_rows[side].items() if row["sensor"] == "probe-temperature")
+            iid = next(iid for iid, row in panel.channel_rows[side].items() if row["sensor"] == "probe-flow")
             self.edit_value(side, iid, "23.25")
             panel.truth_vars[side].set("cooking")
         old_a = deepcopy(panel.probe.readings["A"])

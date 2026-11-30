@@ -14,6 +14,7 @@ from har import storage
 from har.catalogue import categories_for, load_catalogue, validate_catalogue_compatibility
 from har.features import FeatureEncoder, number
 from models import is_fixture
+from har.temporal import validate_clock
 
 
 def current_runtime(ctx):
@@ -25,11 +26,13 @@ def current_runtime(ctx):
             "rooms": getattr(ctx, "rooms", []), "har_config": ctx.har_config}
 
 
-def capture_frame(sensor_states, runtime, time_seconds, catalogue):
+def capture_frame(sensor_states, runtime, time_seconds, catalogue, *, clock_seconds=None):
     from lighting import with_integrated_light_meters
     devices = runtime.get("devices", [])
     sensors = with_integrated_light_meters(runtime.get("sensors", []), devices)
     frame = {"time_seconds": float(time_seconds), "devices": [], "sensors": [], "rooms": [], "sensor_states": {}}
+    if clock_seconds is not None:
+        frame["clock_seconds"] = validate_clock(clock_seconds)
     for kind, objects in (("device", devices), ("sensor", sensors)):
         fields = (("name", "type", "x", "y", "power", "min_consumption", "max_consumption")
                   if kind == "device" else
@@ -68,6 +71,24 @@ def capture_frame(sensor_states, runtime, time_seconds, catalogue):
                 # Preserve failure/missing-sample information across save/replay.
                 observed[key] = []
         frame["sensor_states"][name] = observed
+    occupancy = {}
+    for sensor in frame["sensors"]:
+        observed = frame["sensor_states"].get(sensor["name"], {})
+        # An explicit missing sample must also clear the copied configuration
+        # value: feature fallbacks must not resurrect a stale live reading.
+        for key in ("state", "consumption"):
+            if key in observed:
+                sensor[key] = observed[key][-1] if observed[key] else None
+        if sensor.get("associated_device") and any(
+                catalogue["sensor_categories"][category]["measurement"] == "weight"
+                for category in sensor["categories"]):
+            reading = sensor.get("state")
+            occupancy.setdefault(sensor["associated_device"], []).append(
+                None if reading is None else int(reading > number(sensor.get("min_val"))))
+    for obj in frame["devices"]:
+        if is_fixture(obj) and obj["name"] in occupancy:
+            values = [value for value in occupancy[obj["name"]] if value is not None]
+            obj["state"] = max(values) if values else None
     from har.pir_context import capture_context
 
     frame["pir_context"] = capture_context(sensors, frame["devices"], runtime)
@@ -131,13 +152,13 @@ def stop_recording(ctx):
     return path
 
 
-def process_frame(sensor_states, runtime_sources, activity_state, now_seconds, *, house_state=None):
+def process_frame(sensor_states, runtime_sources, activity_state, now_seconds, *, house_state=None, clock_seconds=None):
     now = number(now_seconds, -1)
     if now < 0:
         raise ValueError("Observation time must be finite and nonnegative.")
     recording = house_state.values.get("har_recording") if house_state is not None else None
     catalogue = recording["session"]["catalogue"] if recording else load_catalogue()
-    frame = capture_frame(sensor_states, runtime_sources, now, catalogue)
+    frame = capture_frame(sensor_states, runtime_sources, now, catalogue, clock_seconds=clock_seconds)
     if recording:
         frames = recording["session"]["frames"]
         frame["labels"] = copy.deepcopy(recording["labels"])

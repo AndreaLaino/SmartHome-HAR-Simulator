@@ -1,7 +1,8 @@
 """One-person daily plans and isolated, explicitly synthetic HAR observations.
 
-Plans describe intentions, not recognition rules. Only the generated observations
-enter HAR features. No live acquisition, model inference or Tk calls happen here.
+Plans describe intentions; explicit "strict" time limits also constrain recognition.
+Observed readings and the simulated clock enter new models' features.
+No live acquisition, model inference or Tk calls happen here.
 """
 
 from __future__ import annotations
@@ -12,12 +13,13 @@ import hashlib
 import json
 import math
 import random
-import re
 from uuid import uuid4
 
 from har import storage
 from har.catalogue import categories_for, validate_categories
 from har.runtime import capture_frame
+from har.temporal import DAY_SECONDS, TimeConstraintError, clock_seconds, habit_context_labels, strict_windows
+from har.temperature import THERMAL_SCHEMA_VERSION, ThermalSimulation
 from models import is_fixture
 
 
@@ -25,16 +27,6 @@ MODES = ("use", "start_cycle", "outside", "idle", "unknown")
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 SOURCE_RUN_COUNT = 9
 CONTROL_SECONDS = 15 * 60
-_CLOCK = re.compile(r"([01]\d|2[0-3]):([0-5]\d)\Z")
-
-
-def clock_seconds(value, *, end=False):
-    if end and value == "24:00":
-        return 86400
-    if not isinstance(value, str) or not _CLOCK.fullmatch(value):
-        raise ValueError("Use HH:MM times; 24:00 is allowed only for an end.")
-    hours, minutes = map(int, value.split(":"))
-    return hours * 3600 + minutes * 60
 
 
 def _validated_plan_header(plan):
@@ -61,7 +53,7 @@ def validate_plan(plan, catalogue):
     previous_end = 0
     for index, period in enumerate(result["periods"], 1):
         if (not isinstance(period, dict)
-                or set(period) - {"start", "end", "labels", "mode", "category", "device_type", "cycle_minutes"}):
+                or set(period) - {"start", "end", "labels", "mode", "category", "device_type", "cycle_minutes", "time_policy"}):
             raise ValueError(f"Period {index}: invalid fields.")
         start, end = clock_seconds(period.get("start")), clock_seconds(period.get("end"), end=True)
         if not previous_end <= start < end:
@@ -105,6 +97,15 @@ def validate_plan(plan, catalogue):
         period.setdefault("category", None)
         period.setdefault("device_type", None)
         period["cycle_minutes"] = duration
+        period.setdefault("time_policy", "flexible")
+        if period["time_policy"] not in ("flexible", "strict"):
+            raise ValueError(f"Period {index}: time_policy must be flexible or strict.")
+    constraints = strict_windows(result["periods"])
+    for period in result["periods"]:
+        for label in period["labels"] or []:
+            if label in constraints and not any(start <= clock_seconds(period["start"])
+                    and clock_seconds(period["end"], end=True) <= end for start, end in constraints[label]):
+                raise TimeConstraintError(f"The routine places {label} outside its explicit allowed times.")
     json.dumps(result, allow_nan=False)
     return result
 
@@ -168,7 +169,19 @@ def _vary_plan(plan, rng):
     varied = deepcopy(plan)
     intervals = [(clock_seconds(p["start"]) // 60, clock_seconds(p["end"], end=True) // 60)
                  for p in plan["periods"]]
+    constraints = strict_windows(plan["periods"])
     for index, (period, (start, end)) in enumerate(zip(varied["periods"], intervals)):
+        if any(label in constraints for label in period["labels"] or []):
+            # "Only these hours" is an allowed window, not a requirement to
+            # occupy its entire duration in every independent synthetic run.
+            # Vary attendance inside the original slot without moving any
+            # observation beyond the user's explicit bounds.
+            duration = rng.randint(max(1, end - start - min(15, int((end - start) * .2))), end - start)
+            shifted = rng.randint(start, end - duration)
+            period["start"] = f"{shifted // 60:02d}:{shifted % 60:02d}"
+            stop = shifted + duration
+            period["end"] = f"{stop // 60:02d}:{stop % 60:02d}"
+            continue
         left = (intervals[index - 1][1] + start) // 2 if index else 0
         right = (end + intervals[index + 1][0]) // 2 if index + 1 < len(intervals) else 1440
         duration = end - start
@@ -186,7 +199,7 @@ def _vary_plan(plan, rng):
     return varied
 
 
-def _source_episodes(plan, rng):
+def _source_episodes(plan, rng, runtime, catalogue):
     """Additional controlled intentions, independent of activity-name spelling."""
     actions = [(index, period) for index, period in enumerate(plan["periods"])
                if period["mode"] in {"use", "start_cycle"}]
@@ -211,8 +224,21 @@ def _source_episodes(plan, rng):
     for index, period in actions:
         shifted, stop = place(period, 0)
         yield finish([shifted], stop, "isolated-action", [index])
+        # Teach that the same scheduled time can also have no activity.
+        idle = {"start": "00:00", "end": shifted["end"], "mode": "outside", "labels": []}
+        yield finish([idle], stop, "time-matched-idle", [index])
+        if (period["mode"] == "use" and stop > 1 and
+                any(not is_fixture(obj) for obj in _candidates(period, runtime, catalogue))):
+            # Switch it on without starting a tracked activity, then leave it
+            # running. Appliance power and the clock cannot substitute for a person.
+            start = {**shifted, "end": "00:01", "labels": [], "mode": "start_cycle",
+                     "cycle_minutes": stop, "time_policy": "flexible"}
+            absent = {"start": "00:01", "end": shifted["end"], "mode": "outside", "labels": []}
+            yield finish([start, absent], stop, "time-matched-unattended", [index])
 
-    cycles = [(index, period) for index, period in actions if period["mode"] == "start_cycle"]
+    constraints = strict_windows(plan["periods"])
+    cycles = [(index, period) for index, period in actions
+              if period["mode"] == "start_cycle" and not any(label in constraints for label in period["labels"] or [])]
     if len(cycles) < 2:
         return
     rng.shuffle(cycles)
@@ -252,11 +278,20 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
     }, runtime, catalogue, seed=seed, sample_seconds=sample_seconds, stop_seconds=CONTROL_SECONDS)
     control_frames = [frame for frame in control["frames"] if frame["time_seconds"] < CONTROL_SECONDS]
     rng, traces, accepted = random.Random(seed), set(), 0
+    # Stratify the controlled experiments over the whole clock, independently
+    # of attendance lead-ins and the RNG selecting physical scene variations.
+    # Keeping most experiments at the usual hour turned flexible habits into
+    # accidental learned restrictions. The original day still teaches habits.
+    clock_shifts = [index * DAY_SECONDS // SOURCE_RUN_COUNT for index in range(SOURCE_RUN_COUNT)]
+    phase = random.Random(seed).randrange(SOURCE_RUN_COUNT)
+    clock_shifts = clock_shifts[phase:] + clock_shifts[:phase]
+    contextual_labels = habit_context_labels(plan)
     for attempt in range(SOURCE_RUN_COUNT * 20):
         varied = plan if attempt == 0 else _vary_plan(plan, rng)
         run_seed = seed if attempt == 0 else rng.randrange(2**32)
         try:
-            session = generate_session(varied, runtime, catalogue, seed=run_seed, sample_seconds=sample_seconds)
+            session = generate_session(varied, runtime, catalogue, seed=run_seed, sample_seconds=sample_seconds,
+                                       _temperature_warmup_seconds=CONTROL_SECONDS)
         except ValueError as error:
             # Timing/device choices can conflict with a still-running cycle.
             # Retry those variants, while reporting invalid original plans.
@@ -265,17 +300,26 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
             continue
         for frame in session["frames"]:
             frame["time_seconds"] += CONTROL_SECONDS
-        session["frames"] = deepcopy(control_frames) + session["frames"]
+        prefix = deepcopy(control_frames)
+        for frame in prefix:
+            frame["clock_seconds"] = (frame["time_seconds"] - CONTROL_SECONDS) % DAY_SECONDS
+        session["frames"] = prefix + session["frames"]
         routine_end = session["frames"][-1]["time_seconds"]
         offset = routine_end + sample_seconds
         episodes, skipped = [], []
         episode_rng = random.Random(run_seed)
+        clock_anchors = {}
+        constraints = strict_windows(plan["periods"])
         for episode_index, (episode_plan, metadata, stop) in enumerate(
-                _source_episodes(session["generator"]["plan"], episode_rng)):
+                _source_episodes(session["generator"]["plan"], episode_rng, runtime, catalogue)):
             episode_seed = episode_rng.randrange(2**32)
+            # Match the independently sampled absence prefix's thermal age.
+            # Other observations retain their existing warm/cold history.
+            lead = (0, 300, CONTROL_SECONDS)[(accepted + episode_index) % 3]
             try:
                 episode = generate_session(episode_plan, runtime, catalogue, seed=episode_seed,
-                                           sample_seconds=sample_seconds, stop_seconds=stop)
+                                           sample_seconds=sample_seconds, stop_seconds=stop,
+                                           _temperature_warmup_seconds=lead)
             except ValueError as error:
                 # Two intended cycles can resolve to the same appliance. Do
                 # not invent a second object or change the original truth.
@@ -283,21 +327,40 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
                     raise
                 skipped.append({**metadata, "reason": str(error)})
                 continue
+            if metadata["kind"] == "time-matched-unattended":
+                # Start the observation after the person has left. The switch-on
+                # prelude is not a negative example of an attended activity.
+                episode["frames"] = [frame for frame in episode["frames"] if frame["time_seconds"] >= 60]
+                for frame in episode["frames"]:
+                    frame["time_seconds"] -= 60
+                stop -= 60
+                metadata = {**metadata, "unrecorded_prelude_seconds": 60}
             # Nine source groups provide three cold, three short-history and
             # three warm-history examples of every action before splitting.
-            lead = (0, 300, CONTROL_SECONDS)[(accepted + episode_index) % 3]
+            period_index = metadata["period_indices"][-1]
+            original = session["generator"]["plan"]["periods"][period_index]
+            if period_index not in clock_anchors:
+                anchor = clock_seconds(original["start"])
+                contextual = any(label in contextual_labels for label in original["labels"] or [])
+                if (not any(label in constraints for label in original["labels"] or [])
+                        and (not contextual or accepted % 3 == 2)):
+                    anchor = (anchor + clock_shifts[accepted]) % DAY_SECONDS
+                clock_anchors[period_index] = anchor
+            anchor = clock_anchors[period_index]
             for frame in deepcopy(control_frames):
                 if frame["time_seconds"] >= lead:
                     continue
+                frame["clock_seconds"] = (anchor - lead + frame["time_seconds"]) % DAY_SECONDS
                 frame["time_seconds"] += offset
                 session["frames"].append(frame)
             start = offset + lead
             for frame in episode["frames"]:
+                frame["clock_seconds"] = (anchor + frame["time_seconds"]) % DAY_SECONDS
                 frame["time_seconds"] += start
                 session["frames"].append(frame)
             episodes.append({**metadata, "seed": episode_seed, "plan": episode["generator"]["plan"],
                              "control_start_seconds": offset, "control_seconds": lead, "start_seconds": start,
-                             "end_seconds": start + stop})
+                             "end_seconds": start + stop, "clock_start_seconds": anchor})
             offset = start + stop + sample_seconds
         trace = hashlib.sha256(json.dumps(
             [{key: value for key, value in frame.items() if key != "labels"} for frame in session["frames"]],
@@ -305,13 +368,15 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
         if trace in traces:
             continue
         traces.add(trace)
-        identity = "routine-source-batch-v2:" + session["simulation_session_id"]
+        identity = "routine-source-batch-v4:" + session["simulation_session_id"] + ":" + trace
         session["simulation_session_id"] = "routine-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
         session["generator"]["source_batch"] = {
-            "version": 2, "seed": seed, "index": accepted, "count": SOURCE_RUN_COUNT,
+            "version": 4, "seed": seed, "index": accepted, "count": SOURCE_RUN_COUNT,
             "control_seconds": CONTROL_SECONDS, "time_jitter_minutes": 15,
             "duration_jitter_fraction": .2, "duration_jitter_max_minutes": 15,
             "original_plan": deepcopy(plan), "routine_end_seconds": routine_end,
+            "clock_context_version": 2, "flexible_clock_shift_seconds": clock_shifts[accepted],
+            "habit_context_activities": sorted(contextual_labels),
             "supplementary_episodes": episodes, "skipped_episodes": skipped,
         }
         session["generator"]["limits"].append(
@@ -326,7 +391,8 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
                      "Check that its actions allow different timings or compatible objects.")
 
 
-def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, partition="source", stop_seconds=86400):
+def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, partition="source", stop_seconds=86400,
+                     _temperature_warmup_seconds=0):
     """Sample an isolated virtual scene, retaining unknown intervals as unknown.
 
     Occupancy jumps between selected object centres; there is no animated route.
@@ -343,6 +409,8 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
         raise ValueError("Sample interval must be an integer between 10 and 300 seconds.")
     if type(stop_seconds) is not int or not 0 < stop_seconds <= 86400:
         raise ValueError("Stop time must be between 1 and 86400 simulated seconds.")
+    if type(_temperature_warmup_seconds) is not int or not 0 <= _temperature_warmup_seconds <= DAY_SECONDS:
+        raise ValueError("Temperature warm-up must be between 0 and 86400 simulated seconds.")
     if partition not in {"source", "target"}:
         raise ValueError("Choose source or target.")
     scene = deepcopy(runtime)
@@ -354,6 +422,12 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
     sensor_names = [sensor.name for sensor in scene["sensors"]]
     if not sensor_names or len(set(sensor_names)) != len(sensor_names):
         raise ValueError("The house needs sensors with distinct names.")
+    thermal = (ThermalSimulation(scene["sensors"], scene["devices"], catalogue=catalogue)
+               if any(sensor.type == "Temperature" for sensor in scene["sensors"]) else None)
+    thermal_metadata = ({"version": THERMAL_SCHEMA_VERSION, "baselines": dict(thermal.baselines)}
+                        if thermal is not None else None)
+    if thermal_metadata is not None and _temperature_warmup_seconds:
+        thermal_metadata["warmup_seconds"] = _temperature_warmup_seconds
     for sensor in scene["sensors"]:
         sensor.state = sensor.consumption = None  # Readings live in sensor_states, not configuration.
     for obj in scene["devices"]:
@@ -364,10 +438,16 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
                      "periods": [{key: value for key, value in period.items() if key != "labels"}
                                  for period in plan["periods"]],
                      "seed": seed, "sample_seconds": sample_seconds}
+    if thermal_metadata is not None:
+        identity_data["temperature_simulation"] = thermal_metadata
     if stop_seconds != 86400:
         identity_data["stop_seconds"] = stop_seconds
     identity = json.dumps(identity_data, sort_keys=True)
     run_id = "routine-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+    if thermal is not None and _temperature_warmup_seconds:
+        for obj in scene["devices"]:
+            obj.state = int(not is_fixture(obj) and "Device_FoodStorage" in categories_for(obj, "device", catalogue))
+        thermal.advance(_temperature_warmup_seconds)
     rng = random.Random(seed)
     epoch = datetime(2000, 1, 1)
     periods = [(clock_seconds(p["start"]), clock_seconds(p["end"], end=True), p, obj) for p, obj in resolved]
@@ -389,6 +469,9 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
     frames = []
     devices = {obj.name: obj for obj in scene["devices"]}
     for seconds in times:
+        # Integrate the previous interval before applying this instant's new
+        # appliance states. Switching on cannot warm an earlier observation.
+        temperatures = thermal.advance(_temperature_warmup_seconds + seconds) if thermal is not None else {}
         current = next(((p, obj) for start, end, p, obj in periods if start <= seconds < end), (None, None))
         period, selected = current
         position = (selected.x, selected.y) if selected is not None else None
@@ -437,9 +520,11 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
                         target.state = int(bool(target.state) or occupied)
             elif sensor.type in {"Smart Meter", "Smartmeter"}:
                 value = power.get(sensor.associated_device)
+            elif sensor.type == "Temperature":
+                value = temperatures[sensor.name]
             key = "consumption" if sensor.type in {"Smart Meter", "Smartmeter"} else "state"
             readings[sensor.name] = {key: [] if value is None else [float(value)]}
-        frame = capture_frame(readings, scene, seconds, catalogue)
+        frame = capture_frame(readings, scene, seconds, catalogue, clock_seconds=seconds % DAY_SECONDS)
         frame["labels"] = deepcopy(period["labels"]) if period is not None else None
         frames.append(frame)
     return storage.validate_session({
@@ -449,9 +534,11 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
         "catalogue": deepcopy(catalogue), "frames": frames,
         "generator": {"kind": "daily-routine", "version": 1, "seed": seed, "sample_seconds": sample_seconds,
                       "stop_seconds": stop_seconds,
+                      **({"temperature_simulation": thermal_metadata} if thermal_metadata is not None else {}),
                       "plan": plan, "limits": ["Instant moves between object centres; fixed walls and doors.",
                                               "Predefined/rated appliance loads with seeded 2% variability.",
                                               "Food-storage devices run in the background; other unused devices are off.",
-                                              "Only virtual PIR, Weight and linked Smart Meter readings are generated.",
+                                              "Virtual PIR, Weight, linked Smart Meter and synthetic Temperature readings are generated.",
+                                              "Temperature follows the local heating/cooling model without real-data replay.",
                                               "Unknown positions and unsupported readings remain missing."]},
     })

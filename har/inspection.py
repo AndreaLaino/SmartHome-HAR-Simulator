@@ -14,7 +14,9 @@ from har.features import FeatureEncoder, latest, number
 from har.learning import predict_vector, score_predictions, validate_model
 from har.runtime import capture_frame
 from har.storage import validate_session
-from models import is_fixture
+from models import Sensor, is_fixture
+from har.temperature import ThermalSimulation, THERMAL_SCHEMA_VERSION
+from har.temporal import DAY_SECONDS, validate_clock
 
 
 def fingerprint(value):
@@ -44,6 +46,7 @@ def house_from_session(session):
         raise ValueError("This recording contains no scene observations.")
     return {"house_id": session["house_id"], "house_label": session["house_label"],
             "catalogue": session["catalogue"], "frame": session["frames"][-1],
+            "temperature_baselines": deepcopy((session.get("generator", {}).get("temperature_simulation") or {}).get("baselines", {})),
             "origin": {"kind": "recorded-template", "session_id": session["session_id"],
                        "provenance": session.get("provenance", "unverified"),
                        "sha256": fingerprint(session)}}
@@ -81,7 +84,7 @@ def sensor_channels(house):
 class TwoHouseProbe:
     """Independent histories, the model's frozen inputs, and labels used only to score."""
 
-    def __init__(self, model, house_a, house_b, *, simulate_power=False, power_seed=42):
+    def __init__(self, model, house_a, house_b, *, simulate_power=False, power_seed=42, start_clock_seconds=None):
         self.model = deepcopy(validate_model(model))
         self.houses = {"A": deepcopy(house_a), "B": deepcopy(house_b)}
         if house_a["house_id"] == house_b["house_id"]:
@@ -99,7 +102,9 @@ class TwoHouseProbe:
         if type(power_seed) is not int or not 0 <= power_seed < 2**32:
             raise ValueError("The power simulation seed must be an integer between 0 and 4294967295.")
         self.simulate_power, self.power_seed = bool(simulate_power), power_seed
+        self.start_clock_seconds = validate_clock(start_clock_seconds)
         self.power_devices, self.power_links, self.power_states, self.power_observed = {}, {}, {}, {}
+        self.temperature_links, self.temperature_observed, self._temperature_sensors = {}, {}, {}
         for side, house in self.houses.items():
             devices = [device for device in house["frame"]["devices"] if not is_fixture(device)]
             if self.simulate_power and len({d["name"] for d in devices}) != len(devices):
@@ -109,6 +114,18 @@ class TwoHouseProbe:
                     if row["key"] == "consumption" and row["categories"] and row["unit"].strip().casefold() not in {"w", "watt", "watts"}:
                         raise ValueError("Simulated appliance profiles produce watts. Configure the power sensor categories in W.")
             self.power_devices[side] = {device["name"]: device for device in devices}
+            temperatures = [sensor for sensor in house["frame"]["sensors"]
+                            if self.simulate_power and sensor["type"] == "Temperature"]
+            self.temperature_links[side] = {sensor["name"]: sensor.get("associated_device")
+                if sensor.get("associated_device") in self.power_devices[side] else None for sensor in temperatures}
+            self.temperature_observed[side] = {sensor["name"]: self.readings[side].get((sensor["name"], "state")) is not None
+                                                for sensor in temperatures}
+            self._temperature_sensors[side] = [Sensor(sensor["name"], sensor.get("x", 0), sensor.get("y", 0),
+                "Temperature", sensor.get("min_val", 0), sensor.get("max_val", 50), 0.1,
+                house.get("temperature_baselines", {}).get(sensor["name"],
+                    self.readings[side].get((sensor["name"], "state"))),
+                associated_device=sensor.get("associated_device"), categories=sensor.get("categories"))
+                for sensor in temperatures]
             self.power_links[side] = {row["sensor"]: row["linked_device"] if row["linked_device"] in self.power_devices[side] else None
                                       for row in self.channels[side] if row["key"] == "consumption"}
             self.power_observed[side] = {sensor: device is not None and self.readings[side][sensor, "consumption"] is not None
@@ -118,7 +135,7 @@ class TwoHouseProbe:
                                     and self.readings[side][sensor, "consumption"] > 0
                                     for sensor, linked in self.power_links[side].items() if linked == device),
                          "start_seconds": None}
-                for device in set(self.power_links[side].values()) if device is not None}
+                for device in set(self.power_links[side].values()) | set(self.temperature_links[side].values()) if device is not None}
         self.reset()
 
     def reset(self):
@@ -132,11 +149,32 @@ class TwoHouseProbe:
         self.records = {side: {algorithm: [] for algorithm in self.models} for side in self.houses}
         self.vectors = {}
         self._power_history = []
+        self._thermal = {side: ThermalSimulation(self._temperature_sensors[side], deepcopy(list(self.power_devices[side].values())),
+                                                catalogue=self.houses[side]["catalogue"])
+                         for side in self.houses}
         if self.simulate_power:
             for states in self.power_states.values():
                 for state in states.values():
                     state["start_seconds"] = None
             self.readings = self._power_readings(0)
+            self._temperature_readings(0, self.readings, self.power_states, self._thermal)
+
+    def temperature_simulated(self, side, sensor):
+        return self.simulate_power and sensor in self.temperature_links[side]
+
+    def _temperature_readings(self, seconds, readings, states, simulations):
+        for side, thermal in simulations.items():
+            for device in thermal.devices:
+                device["state"] = int(states[side].get(device["name"], {}).get("on", False))
+            for name, value in thermal.advance(seconds).items():
+                readings[side][name, "state"] = value if self.temperature_observed[side][name] else None
+
+    def set_temperature_observed(self, side, sensor, observed):
+        if not self.temperature_simulated(side, sensor) or type(observed) is not bool:
+            raise ValueError("Choose a simulated temperature sensor and its availability.")
+        self.temperature_observed[side][sensor] = observed
+        self._temperature_readings(0 if self.time_seconds is None else self.time_seconds,
+                                   self.readings, self.power_states, self._thermal)
 
     def _device_watts(self, side, name, seconds, state):
         from consumption_profiles import consumption_profiles, get_device_consumption
@@ -180,7 +218,7 @@ class TwoHouseProbe:
             raise ValueError("Choose a linked electrical appliance and an On/Off state.")
         states = deepcopy(self.power_states)
         if states[side][device]["on"] != on:
-            states[side][device] = {"on": on, "start_seconds": None}
+            states[side][device] = {"on": on, "start_seconds": self.time_seconds if on else None}
         readings = self._power_readings(0 if self.time_seconds is None else self.time_seconds, states=states)
         self.power_states, self.readings = states, readings
 
@@ -197,6 +235,8 @@ class TwoHouseProbe:
             raise ValueError("Select an available sensor reading.")
         if self.simulate_power and key == "consumption":
             raise ValueError("Power is simulated. Use the appliance On switch and the meter Observed control.")
+        if key == "state" and self.temperature_simulated(side, sensor):
+            raise ValueError("Temperature is simulated. Use the linked appliance On switch and the sensor Observed control.")
         if value is not None:
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
                 raise ValueError("A reading must be a finite number or explicitly missing.")
@@ -211,6 +251,9 @@ class TwoHouseProbe:
             labels = list(dict.fromkeys(label.strip() for label in labels))
         frame = deepcopy(self.houses[side]["frame"])
         frame.update(time_seconds=now, labels=labels, sensor_states={})
+        frame.pop("clock_seconds", None)
+        if self.start_clock_seconds is not None:
+            frame["clock_seconds"] = (self.start_clock_seconds + now) % DAY_SECONDS
         readings = self.readings[side] if readings is None else readings
         fixture_readings = {}
         for sensor in frame["sensors"]:
@@ -244,12 +287,14 @@ class TwoHouseProbe:
             raise ValueError("Provide true labels separately for houses A and B.")
         labels = labels or {}
         power_states = deepcopy(self.power_states)
+        thermal = deepcopy(self._thermal)
         if self.simulate_power:
             for states in power_states.values():
                 for state in states.values():
                     if state["on"] and state["start_seconds"] is None:
                         state["start_seconds"] = now
             readings = self._power_readings(now, states=power_states)
+            self._temperature_readings(now, readings, power_states, thermal)
         else:
             readings = self.readings
         frames = {side: self._frame(side, now, labels.get(side), readings=readings[side]) for side in self.houses}
@@ -261,6 +306,7 @@ class TwoHouseProbe:
         self.encoders, self.vectors, self.time_seconds = encoders, vectors, now
         if self.simulate_power:
             self.power_states, self.readings = power_states, readings
+            self._thermal = thermal
             self._power_history.append({"time_seconds": now, "states": deepcopy(power_states),
                                         "observed": deepcopy(self.power_observed)})
         for side, frame in frames.items():
@@ -282,6 +328,8 @@ class TwoHouseProbe:
                 "source_house_id": self.model["source_house_id"],
                 "feature_schema_version": self.model.get("feature_schema_version", 1),
                 "window_seconds": self.model["window_seconds"], "seed": self.model["seed"],
+                "start_clock_seconds": self.start_clock_seconds,
+                "time_context": deepcopy(self.model.get("time_context")),
                 "training_provenance": self.model.get("training_provenance", []),
                 "houses": {side: {"house_id": house["house_id"], "house_label": house["house_label"],
                                    "template_origin": house["origin"], "catalogue": house["catalogue"],
@@ -307,4 +355,9 @@ class TwoHouseProbe:
                 "note": "Off is 0 W; lights and unknown profiles use constant rated power. "
                         "Known profiles use elapsed simulated time and reproducible measurement noise. "
                         "Switch states are experiment controls, not HAR feature inputs."}
+            report["temperature_simulation"] = {"version": THERMAL_SCHEMA_VERSION,
+                "kind": "existing-local-device-heat-model", "replay": False,
+                "baselines": {side: dict(thermal.baselines) for side, thermal in self._thermal.items()},
+                "current_observed": deepcopy(self.temperature_observed),
+                "note": "Temperatures evolve gradually using nearby appliance states; availability does not stop the thermal simulation."}
         return report

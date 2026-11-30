@@ -354,6 +354,42 @@ class TkSmokeTests(unittest.TestCase):
         self.assertGreater(len(routine.preview.get_children()), 0)
         self.assertIn("Routine validated", routine.status.get())
 
+    def test_manual_har_receives_the_start_hour_and_rollover_instead_of_elapsed_time_as_clock(self):
+        from datetime import timedelta
+        from activity import process_activities
+
+        self.load_home()
+        self.ctx.simulation_menu.invoke("Manual")
+        self.pump()
+        timer = self.ctx.timer_app_instance
+        timer.start_hour_entry.delete(0, tk.END)
+        timer.start_hour_entry.insert(0, "23:59")
+        timer.start_stop()
+        timer.elapsed_time = timedelta(seconds=2)
+        with patch("har.runtime.process_frame", return_value={"status": "no_model", "activities": []}) as process:
+            process_activities(None, timer, self.ctx.house_state.sensor_states(),
+                               self.ctx.house_state, self.ctx._manual_runtime_sources)
+        self.assertEqual(process.call_args.args[3], 120)
+        self.assertEqual(process.call_args.kwargs["clock_seconds"], 60)
+        timer.start_stop()
+
+    def test_routine_preview_exposes_explicit_time_limits_in_english(self):
+        from app.ui.routine_generator import open_routine_generator
+        from har.routines import example_plan
+        from har.runtime import current_runtime
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        plan = example_plan(current_runtime(self.ctx), routine.catalogue)
+        plan["periods"] = [period for period in plan["periods"] if period["labels"]]
+        plan["periods"][0]["time_policy"] = "strict"
+        routine._set_plan(plan)
+        routine.validate()
+        self.pump()
+        rows = [routine.preview.item(iid, "values") for iid in routine.preview.get_children()]
+        self.assertEqual(rows[0][4], "Only these hours")
+
     def test_routine_generator_local_example_save_load_and_generation_leave_house_untouched(self):
         from app.ui.routine_generator import open_routine_generator
 
@@ -396,6 +432,30 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIn("frame_encoding", har_storage.read_json(next((har_storage.DATA_DIR / "sessions").glob("*.json"))))
         self.assertEqual((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config), before)
         self.assertIsNone(getattr(self.ctx, "timer_app_instance", None))
+
+    def test_routine_generator_shows_active_house_and_blocks_proposal_for_empty_map(self):
+        from app.ui.routine_generator import open_routine_generator
+
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        self.pump()
+        self.assertTrue(routine.house_heading.winfo_ismapped())
+        self.assertEqual(routine.house_heading.cget("text"), "Active house: House (unsaved)")
+        routine.api_key.set("")
+        with patch("har.routine_llm.requests.post") as post:
+            routine.buttons[0].invoke()
+            self._wait_for_routine(routine)
+        post.assert_not_called()
+        self.assertIn("active house has no usable objects", routine.status.get())
+
+        self.load_home()
+        self.assertTrue(routine._closed)
+        loaded = open_routine_generator(self.ctx)
+        self.addCleanup(loaded.close)
+        self.assertEqual(loaded.house_heading.cget("text"), "Active house: smoke-home")
+        self.ctx.har_config["house_label"] = "Casa di Teo"
+        self.assertIs(open_routine_generator(self.ctx), loaded)
+        self.assertEqual(loaded.house_heading.cget("text"), "Active house: Casa di Teo")
 
     def test_routine_generator_gemini_worker_returns_to_ui_and_house_change_closes_window(self):
         from app.ui.routine_generator import open_routine_generator
@@ -747,6 +807,65 @@ class TkSmokeTests(unittest.TestCase):
         self.assertEqual(self.ctx.har_config["model_id"], previous_model)
         self.assertEqual(har_storage.list_sessions(), [])
 
+    def test_routine_input_warning_is_rendered_before_worker_continues_and_survives_preview_refresh(self):
+        import threading
+
+        routine = self._routine_training_house(source_count=0)
+        routine._diagnostic_plan = routine.validate()
+        routine._show_loading()
+        rendered = threading.Event()
+        seen = []
+        report = {"warnings": [{"activity": "cooking", "message": "Cooking inputs overlap with no tracked activity."}]}
+        original = routine._apply_input_diagnostics
+        main_thread = threading.get_ident()
+
+        def display(value):
+            # The modal owns focus: do not rewrite the withdrawn Preview Text.
+            with patch.object(routine.preview_note, "insert", side_effect=AssertionError("Hidden Preview update")):
+                original(value)
+            seen.append((threading.get_ident(), routine._diagnostic_box.get("1.0", "end-1c")))
+            self.assertEqual(str(routine._diagnostic_box["state"]), "disabled")
+            rendered.set()
+
+        def job():
+            routine._report_input_diagnostics(report)
+            self.assertTrue(rendered.is_set())
+            return True
+
+        with patch.object(routine, "_apply_input_diagnostics", side_effect=display):
+            routine._worker(job, lambda _result: routine._finish_loading(restore=True))
+            self._wait_for_routine(routine)
+        self.assertEqual(seen[0][0], main_thread)
+        self.assertIn("Cooking inputs overlap", seen[0][1])
+        from app.ui.routine_generator import open_routine_generator
+
+        self.assertIs(open_routine_generator(self.ctx), routine)
+        self.assertIn("Cooking inputs overlap", routine.preview_note.get("1.0", "end-1c"))
+
+    def test_closing_generator_cancels_pending_input_warning_without_starting_fit(self):
+        import threading
+
+        routine = self._routine_training_house(source_count=0)
+        finished, fitted = threading.Event(), threading.Event()
+        errors = []
+
+        def work():
+            try:
+                routine._report_input_diagnostics({"warnings": []})
+                fitted.set()
+            except RuntimeError as error:
+                errors.append(str(error))
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        routine.close()
+        self.assertTrue(finished.wait(3))
+        thread.join(1)
+        self.assertFalse(fitted.is_set())
+        self.assertEqual(errors, ["Model preparation cancelled."])
+
     def test_closing_loading_bar_cancels_training_before_model_save_and_activation(self):
         import threading
 
@@ -806,7 +925,7 @@ class TkSmokeTests(unittest.TestCase):
             self.assertIsNone(getattr(self.ctx, "_learned_har_window", None))
             self.assertEqual(routine.progress.get(), 100)
             self.assertEqual(routine.window.state(), "withdrawn")
-            read_sessions.assert_called_once()
+            read_sessions.assert_not_called()
             models = list_saved_models()
             self.assertEqual(len(models), 1, routine.status.get())
             model = models[0]
@@ -870,13 +989,19 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIsNone(self.ctx.har_config["model_id"])
 
     def test_automatic_model_preserves_older_recordings_and_survives_optional_tree_export_failure(self):
+        from har.demo import demo_sessions
+        from har.learning import evaluate_model
+
         routine = self._routine_training_house(source_count=1)
         original = har_storage.list_sessions()[0]
         original_path = har_storage.DATA_DIR / "sessions" / f"{original['session_id']}.json"
         original_bytes = original_path.read_bytes()
+        target = next(item for item in demo_sessions(sessions_per_house=3) if item["partition"] == "target")
+        har_storage.save_session(target, compact=True)
         routine.export_trees.set(True)
         with patch("app.ui.learned_har.ask_model_name", return_value="New routine batch") as ask_name, \
-                patch("har.tree_export.export_tree_images", side_effect=OSError("Forced tree export failure")) as export:
+                patch("har.tree_export.export_tree_images", side_effect=OSError("Forced tree export failure")) as export, \
+                patch.object(har_storage, "load_session", wraps=har_storage.load_session) as load_session:
             routine.generate()
             self._wait_for_routine(routine)
             export.assert_called_once()
@@ -888,10 +1013,14 @@ class TkSmokeTests(unittest.TestCase):
             "source_training_sessions", "source_validation_sessions", "source_test_sessions")))
         self.assertEqual(len(used), 9)
         self.assertNotIn(original["session_id"], used)
+        self.assertCountEqual([call.args[0] for call in load_session.call_args_list], [*used, target["session_id"]])
         self.assertEqual(original_path.read_bytes(), original_bytes)
-        self.assertEqual(len(har_storage.list_sessions()), 10)
+        sessions = har_storage.list_sessions()
+        self.assertEqual(len(sessions), 11)
         self.assertEqual(self.ctx.har_config["model_id"], models[0]["model_id"])
-        self.assertTrue((har_storage.DATA_DIR / "reports" / f"{models[0]['model_id']}_evaluation.json").is_file())
+        report = har_storage.read_json(har_storage.DATA_DIR / "reports" / f"{models[0]['model_id']}_evaluation.json")
+        self.assertEqual(report, evaluate_model(models[0], sessions))
+        self.assertTrue(all(result["target_sessions"] == 1 for result in report["algorithms"].values()))
         self.assertIn("Tree export incomplete", routine.status.get())
         self.assertEqual(routine.window.state(), "normal")
 

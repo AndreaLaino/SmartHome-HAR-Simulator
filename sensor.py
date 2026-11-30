@@ -619,8 +619,23 @@ def add_sensor(canvas, event, load_active, on_changed=None, on_finished=None):
             on_finished(created)
 
 
-def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=None, active_devices=None):
-    """Compute next Temperature sensor state with no UI side effects."""
+def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=None, active_devices=None,
+                        *, runtime_state=None, allow_replay=True):
+    """Compute temperature; optional private state isolates virtual experiments.
+
+    The legacy delta_seconds argument is in simulated minutes. Virtual callers
+    disable replay so personal CSV/hardware sources never enter synthetic data.
+    """
+    state = globals() if runtime_state is None else runtime_state
+    TEMP_RECENT = state.setdefault("TEMP_RECENT", {})
+    TEMP_GREEN_UNTIL = state.setdefault("TEMP_GREEN_UNTIL", {})
+    TEMP_BASELINE = state.setdefault("TEMP_BASELINE", {})
+    TEMP_CSV_BASELINE = state.setdefault("TEMP_CSV_BASELINE", {})
+    TEMP_DEVICE_OFFSET = state.setdefault("TEMP_DEVICE_OFFSET", {})
+    TEMP_DEVICE_HEAT = state.setdefault("TEMP_DEVICE_HEAT", {})
+    TEMP_SOURCE_MODE = state.setdefault("TEMP_SOURCE_MODE", {})
+    TEMP_LAST_DATETIME = state.setdefault("TEMP_LAST_DATETIME", {})
+    TEMP_SIM_MIN = state.setdefault("TEMP_SIM_MIN", {})
     name, x, y = sensor.name, sensor.x, sensor.y
     try:
         current_state = float(sensor.state)
@@ -653,9 +668,9 @@ def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=
     if not math.isfinite(delta_sim_min):
         delta_sim_min = 0.0
 
-    # A zero/negative step must not advance thermal state. Cap large jumps so a
-    # delayed UI callback cannot instantly finish every heating/cooling curve.
-    delta_sim_min = max(0.0, min(120.0, delta_sim_min))
+    # Integrate the actual elapsed simulation time, including delayed callbacks.
+    # Zero/negative deltas must not invent an extra heating/cooling step.
+    delta_sim_min = max(0.0, delta_sim_min)
 
     sim_min = prev_sim_min + delta_sim_min
     TEMP_SIM_MIN[name] = sim_min
@@ -665,10 +680,11 @@ def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=
     if recent is None:
         recent = deque(maxlen=30)  # last 30 minutes
         TEMP_RECENT[name] = recent
-    recent.append(float(current_state))
+    if delta_sim_min > 0:
+        recent.append(float(current_state))
 
     # Preload CSV target (if any) so we can decide whether to apply daily cycle.
-    csv_target = get_replay_temperature(name, current_datetime)
+    csv_target = get_replay_temperature(name, current_datetime) if allow_replay else None
 
     normalized_datetime = None
     if current_datetime is not None:
@@ -708,6 +724,12 @@ def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=
         base_temp = TEMP_BASELINE[name]
     else:
         base_temp = float(csv_target)
+
+    # A refresh without elapsed time keeps the current synthetic reading,
+    # including its configured precision. A real replay observation may still
+    # initialize/update its own measured baseline at the selected timestamp.
+    if csv_target is None and delta_sim_min == 0:
+        return max(min_val, min(max_val, current_state))
 
     # Device heat contribution
     device_heat = 0.0
@@ -756,7 +778,8 @@ def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=
     external_heat = 0.0 if active_oven_counted else normalized_heating_factor * 0.5
     model_heat = device_heat + external_heat
 
-    device_alpha = 1.0 - math.exp(-delta_sim_min / DEVICE_EFFECT_TIME_CONSTANT_MIN)
+    device_decay = math.exp(-delta_sim_min / DEVICE_EFFECT_TIME_CONSTANT_MIN)
+    device_alpha = 1.0 - device_decay
 
     if csv_target is not None:
         TEMP_DEVICE_HEAT.pop(name, None)
@@ -783,22 +806,29 @@ def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=
             if model_heat > previous_heat
             else DEVICE_HEAT_DOWN_TIME_CONSTANT_MIN
         )
-        heat_alpha = 1.0 - math.exp(-delta_sim_min / heat_time_constant)
-        effective_heat = previous_heat + heat_alpha * (model_heat - previous_heat)
+        heat_decay = math.exp(-delta_sim_min / heat_time_constant)
+        effective_heat = model_heat + (previous_heat - model_heat) * heat_decay
         TEMP_DEVICE_HEAT[name] = effective_heat
 
-        # Keep an unrounded offset so small heating/cooling steps are not lost
-        # when the displayed sensor state is rounded to two decimal places. The
-        # room follows the device's residual heat instead of its binary state.
+        # Solve the coupled device/room response over the whole interval.
+        # The room follows continuously changing residual heat; using only the
+        # interval's final heat made the result depend on callback frequency.
         previous_offset = float(TEMP_DEVICE_OFFSET.get(name, current_state - base_temp))
-        device_offset = previous_offset + device_alpha * (effective_heat - previous_offset)
+        if heat_time_constant == DEVICE_EFFECT_TIME_CONSTANT_MIN:
+            coupling = delta_sim_min / DEVICE_EFFECT_TIME_CONSTANT_MIN * device_decay
+        else:
+            coupling = (heat_time_constant / (heat_time_constant - DEVICE_EFFECT_TIME_CONSTANT_MIN)
+                        * (heat_decay - device_decay))
+        device_offset = (model_heat + (previous_offset - model_heat) * device_decay
+                         + (previous_heat - model_heat) * coupling)
         TEMP_DEVICE_OFFSET[name] = device_offset
         new_state = base_temp + device_offset
 
     new_state = max(min_val, min(max_val, new_state))
     new_state = round(new_state, 2)
 
-    recent.append(float(new_state))
+    if delta_sim_min > 0:
+        recent.append(float(new_state))
 
     if abs(new_state - current_state) > 0.0:
         TEMP_GREEN_UNTIL[name] = sim_min + 5.0

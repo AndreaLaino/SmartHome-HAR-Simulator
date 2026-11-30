@@ -188,6 +188,36 @@ class LearnedHARWindowTests(unittest.TestCase):
         self.root.update()
         self.assertEqual(self.errors, [])
 
+    def test_source_input_warning_is_displayed_on_tk_thread_before_fitting_can_continue(self):
+        import threading
+        import time
+
+        rendered = threading.Event()
+        main_thread = threading.get_ident()
+        seen = []
+        report = {"warnings": [{"activity": "relaxing", "message": "Relaxing inputs also occur without a tracked activity."}]}
+        original = self.ui._apply_input_diagnostics
+
+        def display(value):
+            original(value)
+            seen.append(threading.get_ident())
+            rendered.set()
+
+        def job():
+            self.ui._report_input_diagnostics(report)
+            self.assertTrue(rendered.is_set())
+            return True
+
+        with patch.object(self.ui, "_apply_input_diagnostics", side_effect=display):
+            self.ui._run_worker(job, lambda _result: None)
+            deadline = time.monotonic() + 5
+            while self.ui._busy and time.monotonic() < deadline:
+                self.pump()
+                time.sleep(.01)
+        self.assertFalse(self.ui._busy)
+        self.assertEqual(seen, [main_thread])
+        self.assertIn("Relaxing inputs", self.ui.report_text.get("1.0", "end-1c"))
+
     def interact_with_name_dialog(self, callback, *, existing_names=()):
         def interact():
             dialog = next(child for child in self.ui.window.winfo_children() if isinstance(child, ModelNameDialog))

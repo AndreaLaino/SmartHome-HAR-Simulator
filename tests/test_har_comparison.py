@@ -44,6 +44,19 @@ class HARComparisonTests(unittest.TestCase):
             "source_training_sessions", "source_validation_sessions", "source_test_sessions")]
         self.assertTrue(all(not first & second for i, first in enumerate(partitions) for second in partitions[i + 1:]))
 
+    def test_compact_sessions_train_and_evaluate_like_their_expanded_observations(self):
+        from har.session_codec import pack_session
+
+        packed = [pack_session(session) for session in self.sessions]
+        before = copy.deepcopy(packed)
+        model = train_comparison(packed, "source", window_seconds=30)
+        self.assertEqual(packed, before)
+        for algorithm in ALGORITHM_NAMES:
+            for key in ("classifiers", "feature_names", "source_training_sessions", "source_session_fingerprints",
+                        "source_validation_metrics", "source_test_metrics"):
+                self.assertEqual(model["models"][algorithm][key], self.model["models"][algorithm][key], key)
+        self.assertEqual(evaluate_model(self.model, packed), evaluate_model(self.model, self.sessions))
+
     def test_training_shares_source_encodings_and_matches_uncached_independent_models(self):
         from har.learning import train_source
         from har.features import encode_session
@@ -75,6 +88,13 @@ class HARComparisonTests(unittest.TestCase):
             actual = evaluate_model(self.model, changed, _encoding_cache=cache)
             self.assertEqual(encode.call_count, 1)
         self.assertEqual(actual, evaluate_model(self.model, changed))
+
+    def test_evaluation_checks_for_target_simulation_overlap_with_archived_source_metadata(self):
+        target = copy.deepcopy(self.sessions[-1])
+        archived_source = {"session_id": "older-source", "simulation_session_id": target["simulation_session_id"],
+                           "house_id": self.model["source_house_id"], "partition": "source"}
+        with self.assertRaisesRegex(ValueError, "shares a source simulation identity"):
+            evaluate_model(self.model, [archived_source, target])
 
     def test_encoding_cache_includes_window_schema_catalogue_and_experiment_resets(self):
         from har.features import encode_session

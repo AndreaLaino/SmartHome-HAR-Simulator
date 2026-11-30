@@ -359,7 +359,7 @@ def _sample_binary_sensors(house_state: HouseState, s_sensors, state_store, time
         sensor_name = sensor.name
         sx = int(sensor.x)
         sy = int(sensor.y)
-        current_state = int(round(float(sensor.state)))
+        current_state = float(sensor.state) if sensor_type == "Weight" else int(round(float(sensor.state)))
 
         if sensor_name not in state_store:
             state_store[sensor_name] = {'time': [], 'state': [], 'type': sensor_type}
@@ -367,14 +367,14 @@ def _sample_binary_sensors(house_state: HouseState, s_sensors, state_store, time
             state_store[sensor_name].setdefault('type', sensor_type)
 
         append_unique_binary(state_store[sensor_name], timestamp, current_state, sensor_type)
-        log_sensor_event(house_state, timestamp, sensor_name, sensor_type, sx, sy, int(current_state), "per-second-sample")
+        log_sensor_event(house_state, timestamp, sensor_name, sensor_type, sx, sy, current_state, "per-second-sample")
 
 
 def append_unique_binary(buffer, ts, state_val, type=None):
-    """ Binary state (0/1) with dedup on timestamp:
+    """Binary states, or configured-scale Weight readings, with timestamp dedup:
     - if ts equals and same value -> overwrite (no unnecessary duplicates)
     - if ts equal but value different - > append (preserve edge 0↔1)"""
-    s = 1 if int(round(float(state_val))) else 0
+    s = float(state_val) if type == "Weight" else (1 if int(round(float(state_val))) else 0)
 
     if 'type' not in buffer and type:
         buffer['type'] = type
@@ -407,7 +407,7 @@ def _record_binary_sensor_event(house_state: HouseState, state_store, timestamp,
         sensor_type,
         int(sensor.x),
         int(sensor.y),
-        int(round(float(sensor_state))),
+        float(sensor_state) if sensor_type == "Weight" else int(round(float(sensor_state))),
         reason,
     )
 
@@ -425,7 +425,7 @@ def _handle_pir_interaction(
     pir_adapter = PIRSensorAdapter()
     closest_sensor_pir = find_closest_sensor_within_fov(
         click_pos,
-        s_sensors,
+        [sensor for sensor in s_sensors if sensor.type == "PIR"],
         walls,
         d_doors,
         PIR_MAX_DISTANCE,
@@ -434,6 +434,8 @@ def _handle_pir_interaction(
     next_active = []
 
     for sensor in sim_state["active_pir_sensors"]:
+        if sensor.type != "PIR":
+            continue
         if closest_sensor_pir and sensor.name == closest_sensor_pir.name:
             next_active.append(sensor)
             continue
@@ -462,8 +464,9 @@ def _handle_weight_interaction(house_state: HouseState, s_sensors, state_store, 
 
         target = objects_by_name.get(sensor.associated_device, sensor)
         distance = calculate_distance(click_x, click_y, target.x, target.y)
-        target_state = 1 if distance < 10 else 0
-        reason = "click_nearby" if target_state == 1 else "auto_off"
+        occupied = distance < 10
+        target_state = sensor.max_val if occupied else sensor.min_val
+        reason = "click_nearby" if occupied else "auto_off"
         _, sensor_state = weight_adapter.update(house_state, sensor, target_state, render=False)
         sensor.state = float(sensor_state)
         _record_binary_sensor_event(house_state, state_store, timestamp, sensor, "Weight", sensor_state, reason)
@@ -766,18 +769,14 @@ def update_sensors(canvas, timer_app_instance, activity_label, house_state: Hous
     s_sensors = with_integrated_light_meters(runtime_sources["sensors"], d_devices)
 
     current_elapsed = timer_app_instance.elapsed_time
-    if state["last_temp_elapsed"] is None:
-        state["last_temp_elapsed"] = current_elapsed
-
     if delta_override is not None:
         delta_seconds = float(delta_override)
-        state["last_temp_elapsed"] = current_elapsed
     else:
-        delta_seconds = (current_elapsed - state["last_temp_elapsed"]).total_seconds()
-        state["last_temp_elapsed"] = current_elapsed
-
-        if delta_seconds <= 0:
-            delta_seconds = 1.0
+        previous_elapsed = state["last_temp_elapsed"]
+        delta_seconds = (current_elapsed.total_seconds() if previous_elapsed is None
+                         else (current_elapsed - previous_elapsed).total_seconds())
+        delta_seconds = max(0.0, delta_seconds)
+    state["last_temp_elapsed"] = current_elapsed
 
     simulated_time = timer_app_instance.get_simulated_time()
     current_date = timer_app_instance.current_date

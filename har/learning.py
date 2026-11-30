@@ -17,7 +17,12 @@ from uuid import uuid4
 
 from har.catalogue import validate_catalogue, validate_catalogue_compatibility
 from har.features import FEATURE_SCHEMA_VERSION, FeatureEncoder, encode_session
+from har.observability import analyze_input_overlap
 from har.storage import safe_identifier, validate_session
+from har.temporal import (
+    FLEXIBLE_CLOCK_SHIFT_PROBABILITY, TIME_SCHEMA_VERSION, clock_features, training_clock_augmentation,
+    training_time_constraints, validate_time_context,
+)
 
 
 ALGORITHM_NAMES = {"random_forest": "Random Forest", "gradient_boosting": "Gradient Boosting"}
@@ -106,6 +111,21 @@ def _validate_model(model):
         raise ValueError("The model needs activity labels learned from source examples.")
     if len(set(labels)) != len(labels):
         raise ValueError("Model activity labels must be unique.")
+    diagnostics = model.get("input_diagnostics")
+    if diagnostics is not None and (
+            not isinstance(diagnostics, dict) or diagnostics.get("schema_version") != 1
+            or diagnostics.get("kind") != "source-training-input-overlap"
+            or diagnostics.get("scope") != "source-training-only"
+            or diagnostics.get("source_house_id") != model.get("source_house_id")
+            or type(diagnostics.get("samples")) is not int
+            or diagnostics["samples"] < 0
+            or diagnostics["samples"] != model.get("training_samples")
+            or not isinstance(diagnostics.get("activities"), dict)
+            or set(diagnostics.get("activities", {})) != set(labels)
+            or not isinstance(diagnostics.get("warnings"), list)
+            or any(not isinstance(item, dict) or item.get("activity") not in labels
+                   or not isinstance(item.get("message"), str) for item in diagnostics["warnings"])):
+        raise ValueError("Invalid source input diagnostics.")
     used_sessions = set()
     for key in ("source_training_sessions", "source_validation_sessions", "source_test_sessions"):
         identifiers = model.get(key)
@@ -124,6 +144,10 @@ def _validate_model(model):
     encoder = FeatureEncoder(catalogue, model.get("window_seconds"), schema_version=model.get("feature_schema_version", 1))
     if model.get("feature_names") != encoder.feature_names:
         raise ValueError("Model input schema does not match its category dictionary.")
+    if model.get("feature_schema_version") == TIME_SCHEMA_VERSION:
+        validate_time_context(model.get("time_context"), labels)
+    elif "time_context" in model:
+        raise ValueError("Routine time context requires the clock-aware feature schema.")
     if model["kind"] == COMPARISON_KIND:
         models = model.get("models")
         if not isinstance(models, dict) or set(models) != set(ALGORITHM_NAMES):
@@ -137,6 +161,10 @@ def _validate_model(model):
             validate_model(child)
             if child.get("feature_schema_version", 1) != model.get("feature_schema_version", 1):
                 raise ValueError("Compared models must use the same feature schema version.")
+            if child.get("time_context") != model.get("time_context"):
+                raise ValueError("Compared models must use identical routine time context.")
+            if child.get("input_diagnostics") != model.get("input_diagnostics"):
+                raise ValueError("Compared models must use identical source input diagnostics.")
             if any(field not in model or child.get(field) != model[field] for field in _SHARED_FIELDS):
                 raise ValueError("Compared models must use identical source splits and feature schemas.")
             if child["model_id"] in identities:
@@ -219,6 +247,8 @@ def predict_vector(model, vector):
                 "model_ids": {algorithm: child["model_id"] for algorithm, child in model["models"].items()}}
     if len(vector) != len(model["feature_names"]) or any(not math.isfinite(value) for value in vector):
         raise ValueError("Observation features do not match the trained model.")
+    context = model.get("time_context")
+    clock = vector[-1] if context and vector[-4] else None
     # sklearn fits and traverses trees using float32 inputs; use the same
     # conversion for the portable JSON predictor, including near split points.
     import numpy as np
@@ -228,23 +258,35 @@ def predict_vector(model, vector):
         raise ValueError("Observation features exceed the model's numeric range.")
     if model.get("kind") in {"independent_category_random_forest", "independent_gradient_boosting"}:
         boosting = model["kind"] == "independent_gradient_boosting"
-        scores, confidences, uncertain, activities = {}, {}, [], []
+        scores, confidences, uncertain, activities, excluded = {}, {}, [], [], []
+        observations_missing = bool(context) and not any(value > 0 for name, value in zip(model["feature_names"], vector)
+            if name.startswith("sensor/") and name.endswith("/observed/latest"))
         for label in model["labels"]:
             detector = model["classifiers"][label]
             probability = (_boosting_probability(detector, vector) if boosting
                            else _forest_probabilities(detector["trees"], vector, 1)[0])
             scores[label] = probability
             certainty = confidences[label] = max(probability, 1 - probability)
-            if certainty + 1e-12 < detector["minimum_certainty"]:
+            intervals = context["strict_windows"].get(label) if context else None
+            if intervals and clock is not None and not any(start <= clock < end for start, end in intervals):
+                excluded.append(label)
+            elif context and (clock is None or observations_missing):
+                uncertain.append(label)
+            elif certainty + 1e-12 < detector["minimum_certainty"]:
                 uncertain.append(label)
             elif probability >= detector["threshold"]:
                 activities.append(label)
         status = "ready" if not uncertain else ("uncertain" if len(uncertain) == len(scores) else "partial")
-        return {"activities": activities, "probabilities": scores, "activity_confidences": confidences,
+        result = {"activities": activities, "probabilities": scores, "activity_confidences": confidences,
                 "algorithm": "gradient_boosting" if boosting else "random_forest",
                 "uncertain_activities": uncertain, "confidence": min(confidences.values()),
                 "abstained": bool(uncertain), "status": status,
                 "message": "Independent activity predictions (uncalibrated model confidence)."}
+        if context:
+            result.update(time_context="sensors-and-routine-clock", clock_seconds=clock,
+                          time_excluded_activities=excluded, clock_missing=clock is None,
+                          message="Predictions use sensor observations and routine time context; scores are uncalibrated.")
+        return result
     # Preserve the original joint model's whole-set abstention semantics.
     probabilities = _forest_probabilities(model["trees"], vector, len(model["labels"]))
     scores = dict(zip(model["labels"], probabilities))
@@ -347,7 +389,7 @@ def score_predictions(labels, records):
 
 
 def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algorithm="random_forest",
-                 feature_schema_version=FEATURE_SCHEMA_VERSION, progress=None, _encoding_cache=None):
+                 feature_schema_version=None, progress=None, on_diagnostics=None, _encoding_cache=None):
     """Fit on source sessions; target observations and labels are never inspected."""
     safe_identifier(source_house_id)
     if algorithm not in ALGORITHM_NAMES:
@@ -357,8 +399,9 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     if len(source) < 3:
         raise ValueError("Record at least 3 independent source sessions, resetting the simulation between sessions.")
     identities, traces = set(), set()
-    for session in source:
-        validate_session(session)
+    for index, session in enumerate(source):
+        session = validate_session(session)
+        source[index] = session
         identity = session.get("simulation_session_id", session["session_id"])
         if identity in identities:
             raise ValueError("Several recordings belong to one simulation session. Reset between independent source sessions.")
@@ -371,6 +414,9 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     random.Random(seed).shuffle(source)
     held_out = max(1, len(source) // 5)
     training, validation, testing = source[2 * held_out:], source[:held_out], source[held_out:2 * held_out]
+    if feature_schema_version is None:
+        feature_schema_version = (TIME_SCHEMA_VERSION if any(frame.get("clock_seconds") is not None
+            for session in training for frame in session["frames"]) else FEATURE_SCHEMA_VERSION)
     catalogue = validate_catalogue(training[0]["catalogue"])
     names = FeatureEncoder(catalogue, window_seconds, schema_version=feature_schema_version).feature_names
     activity_count = len({label for session in training for frame in session["frames"]
@@ -394,6 +440,9 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     labels = sorted({label for _, truth in rows for label in truth})
     if not labels:
         raise ValueError("Training sessions need labelled positive activities as well as explicit no-activity examples.")
+    constraints = training_time_constraints(training, labels)
+    if constraints and feature_schema_version != TIME_SCHEMA_VERSION:
+        raise ValueError("Explicit activity time limits require training with observed simulated clocks.")
     import numpy as np
     import sklearn
     from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
@@ -402,6 +451,22 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     y = np.asarray([[int(label in truth) for label in labels] for _, truth in rows], dtype=np.int8)
     if any(len(set(y[:, column])) < 2 for column in range(len(labels))):
         raise ValueError("Each training activity needs positive and negative examples. Label idle frames as No activity.")
+    labelled_frames = [(session, frame) for session in training for frame in session["frames"]
+                       if frame.get("labels") is not None]
+    diagnostics = analyze_input_overlap(names, x, y, labels, catalogue,
+        synthetic=[session.get("provenance") == "scripted-synthetic" for session, _ in labelled_frames],
+        clocks=[frame.get("clock_seconds") if feature_schema_version == TIME_SCHEMA_VERSION else None
+                for _, frame in labelled_frames])
+    diagnostics["source_house_id"] = source_house_id
+    if on_diagnostics is not None:
+        on_diagnostics(copy.deepcopy(diagnostics))
+    augmented_clocks = 0
+    if feature_schema_version == TIME_SCHEMA_VERSION:
+        clocks = training_clock_augmentation(training, seed)
+        for index, clock in enumerate(clocks):
+            if clock is not None:
+                x[index, -4:] = clock_features({"clock_seconds": clock})
+                augmented_clocks += 1
     classifiers = {}
     parameters = ({"n_estimators": 128, "max_depth": 12, "min_samples_leaf": 2,
                    "max_features": 1.0, "class_weight": "balanced_subsample", "random_state": seed, "n_jobs": 1}
@@ -428,6 +493,7 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
              "created_at": datetime.now(timezone.utc).isoformat(), "source_house_id": source_house_id,
              "labels": labels, "catalogue": catalogue, "feature_names": names,
              "feature_schema_version": feature_schema_version,
+             "input_diagnostics": diagnostics,
              "pir_context_training_samples": context_samples,
              "window_seconds": float(window_seconds), "classifiers": classifiers,
              "source_training_sessions": [session["session_id"] for session in training],
@@ -439,6 +505,19 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
              "training_provenance": sorted({session.get("provenance", "human-labelled") for session in training}),
              "seed": seed, "training_samples": len(rows),
              "confidence_note": "Model confidence is uncalibrated, including on another house."}
+    if diagnostics["warnings"]:
+        model["confidence_note"] += " Source training contains conflicting sensor-input patterns; review input_diagnostics."
+    if feature_schema_version == TIME_SCHEMA_VERSION:
+        observed = sum(vector[-4] > 0 for vector, _ in rows)
+        model["time_context"] = {"kind": "sensors-and-routine-clock", "strict_windows": constraints,
+                                 "observed_training_samples": observed}
+        if augmented_clocks:
+            model["time_context"]["training_clock_augmentation"] = {
+                "kind": "synthetic-flexible-window-shifts", "version": 1, "seed": seed,
+                "shifted_windows": augmented_clocks,
+                "eligible_shift_probability": FLEXIBLE_CLOCK_SHIFT_PROBABILITY,
+            }
+        model["confidence_note"] += " Predictions also depend on the person's routine and simulated clock."
     validate_model(model)
     model["source_validation_metrics"] = _score(model, validation, _encoding_cache=_encoding_cache)
     advance(total_steps - 1)
@@ -447,7 +526,8 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     return model
 
 
-def train_comparison(sessions, source_house_id, *, window_seconds=600, seed=42, progress=None, _encoding_cache=None):
+def train_comparison(sessions, source_house_id, *, window_seconds=600, seed=42, progress=None,
+                     on_diagnostics=None, _encoding_cache=None):
     """Fit a reproducible pair with the same source-only split and inputs."""
     models = {}
     encoding_cache = {} if _encoding_cache is None else _encoding_cache
@@ -455,20 +535,30 @@ def train_comparison(sessions, source_house_id, *, window_seconds=600, seed=42, 
         update = (lambda done, total, index=index: progress(index + done / total, len(ALGORITHM_NAMES))) \
                  if progress is not None else None
         models[algorithm] = train_source(sessions, source_house_id, window_seconds=window_seconds,
-                                         seed=seed, algorithm=algorithm, progress=update, _encoding_cache=encoding_cache)
+                                         seed=seed, algorithm=algorithm, progress=update,
+                                         on_diagnostics=on_diagnostics if index == 0 else None,
+                                         _encoding_cache=encoding_cache)
     primary = models["random_forest"]
     model = {field: copy.deepcopy(primary[field]) for field in _SHARED_FIELDS}
     model.update(schema_version=3, kind=COMPARISON_KIND, model_id=uuid4().hex,
                  feature_schema_version=primary["feature_schema_version"],
                  pir_context_training_samples=primary["pir_context_training_samples"],
+                 input_diagnostics=copy.deepcopy(primary["input_diagnostics"]),
                  created_at=datetime.now(timezone.utc).isoformat(), models=models,
                  confidence_note="Both models have uncalibrated confidence; compare held-out labelled metrics.")
+    if "time_context" in primary:
+        model["time_context"] = copy.deepcopy(primary["time_context"])
+        model["confidence_note"] += " Predictions also depend on the person's routine and simulated clock."
     for field in ("source_validation_metrics", "source_test_metrics"):
         model[field] = {"algorithms": {algorithm: child[field] for algorithm, child in models.items()}}
     return validate_model(model)
 
 
 def evaluate_model(model, sessions, *, _encoding_cache=None):
+    """Score held-out source and other-house target sessions using full frames.
+
+    Remaining entries may be metadata summaries for archive identity checks.
+    """
     validate_model(model)
     if model["kind"] == COMPARISON_KIND:
         reports = {algorithm: evaluate_model(child, sessions, _encoding_cache=_encoding_cache)
@@ -480,6 +570,8 @@ def evaluate_model(model, sessions, *, _encoding_cache=None):
                 "source_test_sessions": model["source_test_sessions"], "seed": model["seed"],
                 "window_seconds": model["window_seconds"], "training_samples": model["training_samples"],
                 "feature_schema_version": model.get("feature_schema_version", 1),
+                "time_context": copy.deepcopy(model.get("time_context")),
+                "input_diagnostics": copy.deepcopy(model.get("input_diagnostics")),
                 "pir_context_training_samples": model.get("pir_context_training_samples", 0),
                 "source_validation": {"algorithms": {
                     algorithm: child["source_validation_metrics"] for algorithm, child in model["models"].items()}},
@@ -500,12 +592,12 @@ def evaluate_model(model, sessions, *, _encoding_cache=None):
         if session.get("house_id") == source_id:
             ignored.append(session_id)
             if session_id in model["source_test_sessions"]:
+                session = validate_session(session)
                 if _fingerprint(session) != model["source_session_fingerprints"].get(session_id):
                     raise ValueError("A held-out source session changed after training.")
-                validate_session(session)
                 source_test.append(session)
         elif session.get("partition") == "target":
-            validate_session(session)
+            session = validate_session(session)
             if session.get("simulation_session_id", session_id) in source_simulations:
                 raise ValueError("A target session shares a source simulation identity. Record it independently.")
             if _observation_fingerprint(session) in source_traces:
@@ -521,5 +613,7 @@ def evaluate_model(model, sessions, *, _encoding_cache=None):
                    "scope": "synthetic" if ("scripted-synthetic" in model.get("training_provenance", [])
                                               or any(session.get("provenance") == "scripted-synthetic" for session in target)) else "human-labelled",
                    "source_test": _score(model, source_test, _encoding_cache=_encoding_cache),
+                   "time_context": copy.deepcopy(model.get("time_context")),
+                   "input_diagnostics": copy.deepcopy(model.get("input_diagnostics")),
                    "note": "Only labelled frames are scored; unlabelled frames supply temporal context. Target data is never used to train."})
     return report

@@ -182,6 +182,9 @@ def format_evaluation(report: dict) -> str:
                             for algorithm, scores in report["algorithms"].items())
     count = report.get("labelled_samples", 0)
     lines = []
+    if report.get("time_context"):
+        lines.append("ROUTINE-AWARE: predictions use sensor observations and the simulated clock. "
+                     "These metrics depend on the recorded routine as well as the sensors.\n")
     if report.get("scope") == "synthetic":
         lines.append("SYNTHETIC DEMONSTRATION: scripted observations and labels; this is not measured performance on real people.\n")
     elif report.get("scope") == "human-labelled":
@@ -227,6 +230,7 @@ class LearnedHARWindow:
         self.model_names = {}
         self._jobs = queue.Queue()
         self._progress_updates = queue.Queue()
+        self._diagnostic_updates = queue.Queue()
         self._export_cancelled = threading.Event()
         self._busy = False
         self._success_callback = None
@@ -663,6 +667,26 @@ class LearnedHARWindow:
         self.report_text.insert("1.0", text)
         self.report_text.configure(state="disabled")
 
+    def _apply_input_diagnostics(self, report):
+        from har.observability import format_input_diagnostics
+
+        self._set_report(format_input_diagnostics(report))
+        self.window.update_idletasks()
+
+    def _report_input_diagnostics(self, report):
+        if self._closed:
+            raise RuntimeError("Training cancelled.")
+        if threading.current_thread() is threading.main_thread():
+            self._apply_input_diagnostics(report)
+            return
+        displayed = threading.Event()
+        self._diagnostic_updates.put((report, displayed))
+        while not displayed.wait(.1):
+            if self._closed:
+                raise RuntimeError("Training cancelled.")
+        if self._closed:
+            raise RuntimeError("Training cancelled.")
+
     def _run_worker(self, job, success):
         if self._busy:
             raise ValueError("An experiment is already running.")
@@ -718,7 +742,8 @@ class LearnedHARWindow:
                                      and session["house_id"] == source_id and session["partition"] == "source"]
                 if {session["session_id"] for session in training_sessions} != selected_sources:
                     raise ValueError("Some generated source examples are no longer available. Generate the model again.")
-            model = train_comparison(training_sessions, source_id, window_seconds=seconds, seed=42)
+            model = train_comparison(training_sessions, source_id, window_seconds=seconds, seed=42,
+                                     on_diagnostics=self._report_input_diagnostics)
             model["source_house_label"] = source_label
             model["display_name"] = chosen_name
             storage.save_model(model)
@@ -745,6 +770,9 @@ class LearnedHARWindow:
                     self.model.set(choice)
             source_report = model.get("source_test_metrics")
             prefix = "Comparison saved: Random Forest + Gradient Boosting. Activate it below for side-by-side recognition.\n\n"
+            from har.observability import format_input_diagnostics
+
+            prefix += format_input_diagnostics(model.get("input_diagnostics")) + "\n\n"
             count = model.get("pir_context_training_samples", 0)
             prefix += f"PIR object context observed in {count}/{model['training_samples']} labelled training observations.\n"
             if not count:
@@ -820,6 +848,15 @@ class LearnedHARWindow:
     def _poll(self):
         if self._closed:
             return
+        while True:
+            try:
+                report, displayed = self._diagnostic_updates.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                self._apply_input_diagnostics(report)
+            finally:
+                displayed.set()
         while True:
             try:
                 progress = self._progress_updates.get_nowait()

@@ -183,9 +183,12 @@ def validate_session(session: dict) -> dict:
     if not isinstance(frames, list):
         raise ValueError("Session frames must be a list")
     previous_time = None
+    from har.temporal import validate_clock
+
     for frame in frames:
         if not isinstance(frame, dict):
             raise ValueError("Invalid session frame")
+        validate_clock(frame.get("clock_seconds"))
         seconds = frame.get("time_seconds")
         if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds < 0:
             raise ValueError("Frame time must be a nonnegative number")
@@ -338,7 +341,7 @@ def _list_metadata(kind: str) -> list[dict]:
 def list_session_metadata() -> list[dict]:
     """List headers/counts without expanding or validating observation frames.
 
-    These are display summaries; training/evaluation must load full sessions.
+    These are display and identity summaries. Fitting and scoring use full frames.
     """
     return _list_metadata("sessions")
 

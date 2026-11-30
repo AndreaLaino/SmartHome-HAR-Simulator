@@ -13,6 +13,7 @@ from tkinter import ttk
 from app.ui.theme import apply_theme_tree
 from har.inspection import TwoHouseProbe, house_from_csv, house_from_session
 from har.learning import ALGORITHM_NAMES
+from har.temporal import DAY_SECONDS, clock_seconds
 
 
 def _percent(value):
@@ -50,8 +51,8 @@ class HouseComparisonPanel:
         frame.rowconfigure(3, weight=1, minsize=165)
         frame.rowconfigure(5, weight=2, minsize=150)
         self.intro = ttk.Label(frame, text=(
-            "SYNTHETIC PROBE · Power: click On to switch the appliance; click Observed for a missing meter. "
-            "Other readings: double-click Value. Sample / advance updates the simulated watts."),
+            "SYNTHETIC PROBE · Power and temperature: click On to switch a linked appliance; click Observed for a missing sensor. "
+            "Other readings: double-click Value. Sample / advance updates consumption and heating/cooling."),
             wraplength=1000)
         self.intro.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         choices = ttk.Frame(frame)
@@ -93,6 +94,7 @@ class HouseComparisonPanel:
             table.grid(row=0, column=0, sticky="nsew")
             self.sensor_trees[side] = tree
             tree.tag_configure("generated_power", foreground="#6b7280")
+            tree.tag_configure("generated_temperature", foreground="#6b7280")
             tree.bind("<Button-1>", lambda event, s=side: owner._safe(lambda: self._click_sensor_control(s, event)))
             tree.bind("<space>", lambda _event, s=side: owner._safe(lambda: self._toggle_selected_appliance(s)))
             tree.bind("<Double-Button-1>", lambda event, s=side: owner._safe(lambda: self._edit_value(s, event)))
@@ -109,14 +111,21 @@ class HouseComparisonPanel:
             ttk.Checkbutton(truth, text="No activity", variable=self.idle_vars[side]).grid(row=0, column=2)
         controls = ttk.Frame(frame)
         controls.grid(row=4, column=0, sticky="ew", pady=5)
+        timing = ttk.Frame(controls)
+        timing.pack(fill="x")
+        actions = ttk.Frame(controls)
+        actions.pack(fill="x", pady=(3, 0))
+        self.start_hour = tk.StringVar(master=frame, value="00:00")
+        ttk.Label(timing, text="Start time (HH:MM)").pack(side="left")
+        ttk.Entry(timing, textvariable=self.start_hour, width=6).pack(side="left", padx=(4, 12))
         self.step_seconds = tk.StringVar(master=frame, value="30")
-        ttk.Label(controls, text="Step (simulated seconds)").pack(side="left")
-        ttk.Entry(controls, textvariable=self.step_seconds, width=7).pack(side="left", padx=4)
-        ttk.Button(controls, text="Sample / advance both houses", command=lambda: owner._safe(self.advance)).pack(side="left", padx=6)
-        ttk.Button(controls, text="Reset probe", command=lambda: owner._safe(self.reset)).pack(side="left")
-        ttk.Button(controls, text="Save probe…", command=lambda: owner._safe(self.save)).pack(side="left", padx=6)
+        ttk.Label(timing, text="Step (simulated seconds)").pack(side="left")
+        ttk.Entry(timing, textvariable=self.step_seconds, width=7).pack(side="left", padx=4)
+        ttk.Button(actions, text="Sample / advance both houses", command=lambda: owner._safe(self.advance)).pack(side="left")
+        ttk.Button(actions, text="Reset probe", command=lambda: owner._safe(self.reset)).pack(side="left", padx=6)
+        ttk.Button(actions, text="Save probe…", command=lambda: owner._safe(self.save)).pack(side="left")
         self.clock = tk.StringVar(master=frame, value="No samples")
-        ttk.Label(controls, textvariable=self.clock).pack(side="right")
+        ttk.Label(timing, textvariable=self.clock).pack(side="right")
         results = ttk.Notebook(frame)
         results.grid(row=5, column=0, sticky="nsew")
         labels_tab, totals_tab, metrics_tab, model_tab, inputs_tab = (ttk.Frame(results, padding=4) for _ in range(5))
@@ -127,10 +136,10 @@ class HouseComparisonPanel:
             tab.rowconfigure(0, weight=1)
         box, self.predictions = _table(labels_tab, (
             ("house", "House", 55), ("algorithm", "Algorithm", 130), ("label", "Activity", 140),
-            ("decision", "Decision", 100), ("score", "P(activity)*", 100),
+            ("decision", "Decision", 100), ("score", "Model score*", 100),
             ("certainty", "Certainty*", 100), ("truth", "True label", 100)), height=5)
         box.grid(row=0, column=0, sticky="nsew")
-        self.label_note = ttk.Label(labels_tab, text="* Uncalibrated scores, not measured accuracy. Blank labels mean unknown; No activity supplies explicit negatives.",
+        self.label_note = ttk.Label(labels_tab, text="* Uncalibrated model scores before explicit time limits, not measured accuracy. Blank labels mean unknown; No activity supplies explicit negatives.",
                                     wraplength=990)
         self.label_note.grid(row=1, column=0, sticky="ew")
         box, self.totals = _table(totals_tab, (
@@ -209,6 +218,7 @@ class HouseComparisonPanel:
         if not model_id or a not in self.house_choices or b not in self.house_choices:
             raise ValueError("Choose a saved model and a scene for each house.")
         sources = [self.house_choices[key] for key in (a, b)]
+        start_clock = clock_seconds(self.start_hour.get().strip())
         catalogue = deepcopy(self.owner.catalogue)
         storage = self.owner.storage
         retained = {}
@@ -220,6 +230,7 @@ class HouseComparisonPanel:
                                       "channels": {(row["sensor"], row["key"]): row for row in self.probe.channels[side]},
                                       "power_states": deepcopy(self.probe.power_states[side]),
                                       "power_observed": dict(self.probe.power_observed[side]),
+                                      "temperature_observed": dict(self.probe.temperature_observed[side]),
                                       "labels": self.truth_vars[side].get(), "idle": self.idle_vars[side].get()}
 
         def job():
@@ -227,7 +238,7 @@ class HouseComparisonPanel:
             houses = [house_from_csv(value, catalogue) if kind == "csv" else
                       house_from_session(value if "frames" in value else storage.load_session(value["session_id"]))
                       for kind, value in sources]
-            return TwoHouseProbe(model, *houses, simulate_power=True)
+            return TwoHouseProbe(model, *houses, simulate_power=True, start_clock_seconds=start_clock)
 
         def success(probe):
             self.probe, self._active_choices = probe, choices
@@ -239,10 +250,15 @@ class HouseComparisonPanel:
                         old_row = previous["channels"].get(key)
                         if old_row is not None and all(row[field] == old_row[field] for field in
                                                       ("type", "categories", "unit", "linked_device")):
-                            if row["key"] == "consumption":
-                                device = row["linked_device"]
+                            temperature = self._temperature_row(side, row)
+                            if row["key"] == "consumption" or temperature:
+                                device = (probe.temperature_links[side].get(row["sensor"]) if temperature
+                                          else row["linked_device"])
                                 if device in probe.power_states[side] and device in previous["power_states"]:
                                     probe.set_device_on(side, device, previous["power_states"][device]["on"])
+                                if temperature:
+                                    probe.set_temperature_observed(side, row["sensor"], previous["temperature_observed"][row["sensor"]])
+                                elif device in probe.power_states[side] and device in previous["power_states"]:
                                     probe.set_power_observed(side, row["sensor"], previous["power_observed"][row["sensor"]])
                             else:
                                 # Membership preserves both a valid zero and an explicitly missing reading.
@@ -258,7 +274,8 @@ class HouseComparisonPanel:
                     iid = str(number)
                     self.channel_rows[side][iid] = row
                     self.sensor_trees[side].insert("", "end", iid=iid, values=self._reading_display(side, row),
-                                                   tags=("generated_power",) if row["key"] == "consumption" else ())
+                                                   tags=(("generated_temperature",) if self._temperature_row(side, row)
+                                                         else ("generated_power",) if row["key"] == "consumption" else ()))
                 if rows:
                     self.sensor_trees[side].selection_set("0")
             identity = "A matches source identity" if probe.houses["A"]["house_id"] == probe.model["source_house_id"] else \
@@ -278,11 +295,16 @@ class HouseComparisonPanel:
         if self.owner._busy:
             raise ValueError("Wait for the current experiment to finish.")
 
+    def _temperature_row(self, side, row):
+        return row["key"] == "state" and self.probe.temperature_simulated(side, row["sensor"])
+
     def _reading_display(self, side, row):
         value = self.probe.readings[side][row["sensor"], row["key"]]
         power = row["key"] == "consumption" and self.probe.simulate_power
-        device = self.probe.power_links[side].get(row["sensor"]) if power else None
-        on = ("☑" if self.probe.power_states[side][device]["on"] else "☐") if device is not None else "—" if power else ""
+        temperature = self._temperature_row(side, row)
+        device = (self.probe.temperature_links[side].get(row["sensor"]) if temperature else
+                  self.probe.power_links[side].get(row["sensor"]) if power else None)
+        on = ("☑" if self.probe.power_states[side][device]["on"] else "☐") if device is not None else "—" if power or temperature else ""
         return (row["sensor"], ", ".join(row["categories"]) or "Unclassified", row["unit"],
                 "—" if value is None else f"{value:g}", "No" if value is None else "Yes", row["linked_device"], on)
 
@@ -296,38 +318,47 @@ class HouseComparisonPanel:
     def _refresh_power_rows(self):
         for side, rows in self.channel_rows.items():
             for iid, row in rows.items():
-                if row["key"] == "consumption":
+                if row["key"] == "consumption" or self._temperature_row(side, row):
                     self.sensor_trees[side].item(iid, values=self._reading_display(side, row))
 
     def _click_sensor_control(self, side, event):
         iid, column = self._sensor_cell(side, event)
-        if iid is None or column not in ("on", "observed") or self.channel_rows[side][iid]["key"] != "consumption":
+        if iid is None or column not in ("on", "observed"):
+            return
+        row = self.channel_rows[side][iid]
+        temperature = self._temperature_row(side, row)
+        if row["key"] != "consumption" and not temperature:
             return
         if not self._commit_cell_edit():
             return "break"
         self._require_probe()
-        row = self.channel_rows[side][iid]
         self.sensor_trees[side].selection_set(iid)
         self.sensor_trees[side].focus(iid)
         if column == "on":
             self._toggle_appliance(side, row)
         else:
-            self.probe.set_power_observed(side, row["sensor"], not self.probe.power_observed[side][row["sensor"]])
+            if temperature:
+                self.probe.set_temperature_observed(side, row["sensor"], not self.probe.temperature_observed[side][row["sensor"]])
+            else:
+                self.probe.set_power_observed(side, row["sensor"], not self.probe.power_observed[side][row["sensor"]])
             self._refresh_power_rows()
-            self.owner.status.set("Meter availability updated. A missing reading is separate from an appliance being off.")
+            self.owner.status.set("Sensor availability updated. A missing reading is separate from an appliance being off.")
         return "break"
 
     def _toggle_appliance(self, side, row):
-        device = self.probe.power_links[side].get(row["sensor"])
+        temperature = self._temperature_row(side, row)
+        device = (self.probe.temperature_links[side].get(row["sensor"]) if temperature
+                  else self.probe.power_links[side].get(row["sensor"]))
         if device is None:
-            raise ValueError("This meter needs a linked electrical appliance to simulate its power.")
+            raise ValueError("This sensor has no linked electrical appliance to switch.")
         self.probe.set_device_on(side, device, not self.probe.power_states[side][device]["on"])
         self._refresh_power_rows()
-        self.owner.status.set("Appliance switch updated. Sample / advance follows its consumption profile; true labels remain separate.")
+        self.owner.status.set("Appliance switch updated. Sample / advance updates consumption and temperature; true labels remain separate.")
 
     def _toggle_selected_appliance(self, side):
         selected = self.sensor_trees[side].selection()
-        if selected and self.channel_rows[side][selected[0]]["key"] == "consumption":
+        if selected and (self.channel_rows[side][selected[0]]["key"] == "consumption" or
+                         self._temperature_row(side, self.channel_rows[side][selected[0]])):
             if self._commit_cell_edit():
                 self._require_probe()
                 self._toggle_appliance(side, self.channel_rows[side][selected[0]])
@@ -341,6 +372,9 @@ class HouseComparisonPanel:
         if not self._commit_cell_edit():
             return "break"
         self._require_probe()
+        if self._temperature_row(side, self.channel_rows[side][iid]):
+            self.owner.status.set("Temperature is read-only and follows simulated heating/cooling. Use On for its linked appliance.")
+            return "break"
         if self.channel_rows[side][iid]["key"] == "consumption" and self.probe.simulate_power:
             self.owner.status.set("Power is read-only and follows the appliance profile. Click its On checkbox to switch it.")
             return "break"
@@ -405,6 +439,8 @@ class HouseComparisonPanel:
         if not self._commit_cell_edit():
             return
         self._require_probe()
+        if self.probe.start_clock_seconds != clock_seconds(self.start_hour.get().strip()):
+            raise ValueError("Start time changed. Reset probe or load the comparison to apply it.")
         labels = {}
         for side in ("A", "B"):
             truth = parse_labels(self.truth_vars[side].get())
@@ -424,6 +460,7 @@ class HouseComparisonPanel:
         if not self._commit_cell_edit():
             return
         self._require_probe()
+        self.probe.start_clock_seconds = clock_seconds(self.start_hour.get().strip())
         self.probe.reset()
         self._refresh_power_rows()
         self._render()
@@ -435,6 +472,9 @@ class HouseComparisonPanel:
             tree.delete(*tree.get_children())
         self.clock.set("No samples" if probe.time_seconds is None else
                        f"t = {probe.time_seconds:g} s · {len(probe.frames['A'])} samples")
+        if probe.time_seconds is not None and probe.start_clock_seconds is not None:
+            current = int((probe.start_clock_seconds + probe.time_seconds) % DAY_SECONDS)
+            self.clock.set(f"{current // 3600:02d}:{current % 3600 // 60:02d} · " + self.clock.get())
         for side, algorithms in probe.metrics().items():
             for algorithm, scores in algorithms.items():
                 name, count = ALGORITHM_NAMES.get(algorithm, algorithm), scores["labelled_samples"]
@@ -450,7 +490,8 @@ class HouseComparisonPanel:
                     if last is not None:
                         known = label in probe.model["labels"]
                         uncertain = label in last.get("uncertain_activities", probe.model["labels"] if last["abstained"] else [])
-                        decision = "Unsupported" if not known else "Uncertain" if uncertain else \
+                        excluded = label in last.get("time_excluded_activities", [])
+                        decision = "Unsupported" if not known else "Outside allowed time" if excluded else "Uncertain" if uncertain else \
                             "Detected" if label in last["activities"] else "Not detected"
                         truth = "Unknown" if last["expected"] is None else "Yes" if label in last["expected"] else "No"
                         self.predictions.insert("", "end", values=(side, name, label, decision,
@@ -460,6 +501,8 @@ class HouseComparisonPanel:
                       "model_id": probe.model["model_id"], "source_house_id": probe.model["source_house_id"],
                       "window_seconds": probe.model["window_seconds"], "seed": probe.model["seed"],
                       "feature_schema_version": probe.model.get("feature_schema_version", 1),
+                      "time_context": probe.model.get("time_context"),
+                      "input_diagnostics": probe.model.get("input_diagnostics"),
                       "training_provenance": probe.model.get("training_provenance", []),
                       "activities": probe.model["labels"],
                       "algorithms": {name: {"hyperparameters": child.get("hyperparameters", {}),

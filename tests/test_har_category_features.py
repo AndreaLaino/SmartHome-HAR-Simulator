@@ -42,6 +42,34 @@ class CategoryFeatureTests(unittest.TestCase):
         self.assertEqual(primitives(source, self.catalogue), primitives(target, self.catalogue))
         self.assertFalse(any("oven-a" in name or "cooking" == name for name in primitive_names(self.catalogue)))
 
+    def test_replaced_same_timestamp_restores_the_last_change_of_the_final_observation(self):
+        frame = self.frame()
+        frame["sensor_states"]["meter-a"]["consumption"] = [0]
+        encoder = FeatureEncoder(self.catalogue)
+        encoder.update(frame)
+        frame["time_seconds"] = 60
+        frame["sensor_states"]["meter-a"]["consumption"] = [500]
+        encoder.update(frame)
+        frame["sensor_states"]["meter-a"]["consumption"] = [0]
+        replaced = encoder.update(frame)
+        reference = FeatureEncoder(self.catalogue)
+        reference.update(dict(frame, time_seconds=0))
+        self.assertEqual(replaced, reference.update(frame))
+        self.assertEqual(dict(zip(encoder.feature_names, replaced))["device/Device_Cooking/on_fraction/age_since_change"], 60)
+
+    def test_explicit_missing_weight_cannot_resurrect_cached_presence_or_fixture_occupancy(self):
+        frame = self.frame()
+        frame["devices"] = [{"name": "seat", "type": "Chair", "object_kind": "fixture", "state": 1,
+                             "categories": ["Device_Seating"]}]
+        frame["sensors"] = [{"name": "load", "type": "Weight", "min_val": 0, "max_val": 1,
+                             "state": 1, "associated_device": "seat", "categories": ["Sensor_Weight"]}]
+        for value, observed, occupancy in (([], 0, 0), ([None], 0, 0), ([0], 1, 0), ([1], 1, 1)):
+            with self.subTest(value=value):
+                frame["sensor_states"] = {"load": {"state": value}}
+                actual = self.channels(frame)
+                self.assertEqual(actual["sensor/Sensor_Weight/observed"], observed)
+                self.assertEqual(actual["device/Device_Seating/on_fraction"], occupancy)
+
     def test_explicit_empty_multiple_and_extra_categories_have_distinct_meanings(self):
         frame = self.frame()
         frame["devices"][0]["categories"] = None

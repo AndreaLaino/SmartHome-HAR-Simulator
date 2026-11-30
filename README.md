@@ -99,6 +99,9 @@ Record new independent source sessions and retrain to use these channels;
 earlier recordings lack the coverage snapshots and are treated as unknown.
 The training report shows how many labelled training observations have PIR
 object context. Older saved models retain their original feature schema.
+Explicitly missing presence/load samples also clear cached occupancy in HAR;
+a valid zero remains an observed reading. Manual Weight interactions use the
+configured minimum/maximum scale, matching generated readings and their logs.
 
 For quick recording, click the **graduation hat** in the left toolbar. A panel
 below the map offers activity buttons, **No activity (idle)**, **Add activity**,
@@ -119,8 +122,10 @@ use **Add activity** for any additional names.
 **Train & models…** opens the existing training tab.
 
 For an experimental text-to-routine workflow, open **Training > Generate daily
-routine…**. Describe the day in English or Italian; newly generated routine text
-uses English and existing activity names are preserved. Gemini proposes a small
+routine…**. Check **Active house** at the top. **Propose with Gemini** checks for
+at least one device or fixture with a device category before sending a request.
+Describe the day in English or Italian. The generator writes new routine text in
+English and preserves existing activity names. Gemini proposes a small
 editable JSON plan; a local virtual generator produces a synthetic HAR session
 for the loaded house. Saved or manually edited JSON routines work without
 credentials. Open **Preview** to validate the routine and review object
@@ -141,6 +146,34 @@ assumptions; their gaps remain unlabelled rather than negative training examples
 Valid explicit no-activity periods are preserved. If no supported labelled
 activity remains, model generation cannot proceed. Appliance power alone cannot
 establish that someone performed an activity.
+New routine models also use the **observed simulated clock**. Ordinary routine
+times are flexible habits; only an explicit restriction such as "sleep only
+from 22:00 to 06:00" creates mandatory allowed hours. Gemini marks these periods
+with `time_policy: "strict"`; omitted policies remain `"flexible"` for saved
+routines. Overnight restrictions use two periods split at midnight. **Preview**
+shows which periods impose limits. Conflicting explicit limits require correction.
+Set **Start hour** in Manual before starting a fresh simulation. Recognition uses
+that displayed time, including midnight rollover, separately from elapsed time.
+The generator adds time-matched inactive and unattended-appliance examples so
+the clock and appliance power alone do not establish a person's activity.
+Controlled flexible-action experiments are spread over the full day across
+the nine source runs, with matching inactive/unattended controls at those same
+hours. The original day retains the person's habitual times. This gives sensor
+evidence at unfamiliar hours without treating the usual schedule as a hard limit;
+an explicit "only" limit always excludes that activity outside its allowed windows. Missing clocks or
+missing sensor observations remain uncertain. Clock-aware models use feature
+schema 3; models saved with schemas 1 and 2 keep their original behaviour.
+During fitting, three quarters of eligible synthetic training windows receive
+alternative clock times, with their past sensor history and labels preserved.
+Strict actions and their matched controls retain their times. When the routine
+assigns different intentions to the same action pattern, such as two uses of
+the same TV, those windows retain their habit context. Only the source training
+split is augmented; saved recordings and held-out evaluations use their recorded
+clocks. This adds no rows, and the model records the augmentation seed and count.
+Regenerate the examples and model to use this context; earlier elapsed-only
+recordings do not acquire a guessed time of day. Routine-aware metrics and scores
+depend on the person's recorded habits and are identified as such in reports;
+synthetic results are not measurements of recognition on real people.
 **Generate model & try on map** automatically creates nine varied source runs
 and their virtual sensor readings, asks for a model name, trains RF + Gradient
 Boosting, then activates the comparison and starts Manual mode. The routine
@@ -160,13 +193,22 @@ beyond one day and increase training time. All frames in one source run stay in
 the same training, validation or test split. The generator records experiment
 plans, seeds and any impossible overlapping controls it skipped. Batches use a
 new simulation identity so previous recordings and models remain available.
+Source batch version 4 distributes flexible experiments over the day, varies
+strict activities only inside their original
+allowed windows and includes the generated observation digest in the run identity.
+This allows fixed-time passive-object routines to produce distinct source runs;
+changed profile observations create a new run instead of conflicting with an old
+saved simulation. Earlier version-2 and version-3 experiment boundaries remain readable.
+Regenerate the source examples and train a new model to apply the broader clock
+coverage; retraining only the older examples keeps their original timetable bias.
 Training uses this generated batch and preserves older recordings.
 Generation uses metadata summaries to look up existing recordings, loading a
 complete recording only when reusing that exact simulation. Before training,
-the archive is loaded and fully validated once. RF, Gradient Boosting and the
-evaluation report reuse identical encoded features within that operation;
-this temporary cache is discarded afterwards. Source splits and target-data
-exclusion remain unchanged.
+the generator fully loads and validates the selected source recordings and the
+other-house targets used for evaluation. The remaining archive entries contribute
+their metadata for identity checks. RF, Gradient Boosting and the evaluation
+report reuse the encoded features within that operation. The cache is discarded
+afterwards.
 To train from existing recordings or record source/target sessions, use
 **Training > Learned activity recognition…** and the recording controls below
 the map. The avatar remains under manual control.
@@ -201,6 +243,22 @@ Training runs in the background; fitting two algorithms takes more time than one
 The JSON report in `har_data/reports/` contains precision, recall, F1 and coverage
 for both models, with source hold-out and target results kept separate. Model
 files preserve source session fingerprints, seed, parameters and sklearn version.
+Before fitting, **Source input check** reports measured sensor histories that
+have conflicting activity labels in the source training split. Warnings appear
+in the routine generator's loading window and Preview, or in the training report
+area of Learned activity recognition. They are nonblocking and are saved as
+`input_diagnostics` in the model and evaluation report; Compare houses exposes
+them under **Model**. Validation and target data do not influence this check.
+The diagnostic compares the full sensor/history inputs and checks the clock
+separately. It distinguishes overlaps that routine times separate from conflicts
+also observed at the same time. Explicitly scripted synthetic readings use small
+noise bands; other recordings require exact model inputs. A valid zero remains
+different from a missing observation. Counts describe overlapping training
+windows, not an error rate or proof of unobservability. Review the labels and
+independent measurements when warnings appear; high model confidence does not
+restore information the available sensors cannot provide. Recognition thresholds
+and decisions continue to come from the trained model. Existing models without
+diagnostics remain loadable; a new training run creates the saved diagnostic.
 Paired live predictions, simulated time, model IDs, and any current recording
 labels are appended to `saves/<session>/har_comparison.jsonl`. Without a labelled
 recording the expected activity is `null`; predictions are never treated as truth.
@@ -216,17 +274,34 @@ their files are picked up without reusing stale observations or trees.
 Power readings are grey and read-only: click **On** to switch the linked appliance,
 and **Sample / advance both houses** updates watts from its predefined consumption
 profile with reproducible simulated noise. Off gives 0 W when the meter is observed;
-click **Observed** to separately simulate a missing meter. Other sensor values
+click **Observed** to separately simulate a missing meter. Temperature readings
+are also grey and read-only. Their **On** switch controls the linked electrical
+appliance, shared with any meter on that appliance. Degrees Celsius evolve
+gradually with nearby appliance heat, including residual heat after switching
+off. Unlinked temperature sensors have no appliance switch. **Observed** hides
+the reading without stopping its thermal evolution. Resetting the probe restarts
+temperatures at their initial ambient values. These synthetic readings use the
+simulator's local heat model, without real CSV replay or hardware access.
+Heating and cooling advance only with elapsed simulated time; repeated refreshes
+at the same instant add no heat. Normal and larger time steps use the same
+thermal response, including fractional steps.
+The routine generator uses the same thermal dynamics in new source data;
+regenerate the source examples and model to learn from these temperatures.
+Other sensor values
 remain editable with a double-click; Enter or a click elsewhere confirms,
 Escape cancels, and an empty cell means a missing reading. Changing the model
 preserves compatible switches, sensor readings and expected labels for unchanged
-houses; time, profiles, history and scores restart for the new model. Use
-**Sample / advance both houses** to compare each activity's RF/Gradient
+houses; time, profiles, history and scores restart for the new model.
+**Start time (HH:MM)** to set the simulated clock for both houses. After changing
+it, **Reset probe** or reload the comparison to begin a new history. The displayed
+clock, exported observations and model inputs share that time. Explicit time
+restrictions appear as **Outside allowed time** in the activity decisions.
+Use **Sample / advance both houses** to compare each activity's RF/Gradient
 Boosting score, decision and uncertainty. Both houses use the frozen model inputs
 and independent simulated-time histories. Optional true labels produce per-house,
 per-activity precision, recall, F1 and coverage for this probe. **Save probe…**
 saves observations, labels, model fingerprint, input values, profile definitions,
-power switches, simulation seed and scores.
+appliance switches, thermal baselines, sensor availability, simulation seed and scores.
 All edited probes are **synthetic**, even when based on a physical recording;
 they are not independent held-out estimates of transfer performance. Human labels
 alone do not establish real sensor acquisition. See the
