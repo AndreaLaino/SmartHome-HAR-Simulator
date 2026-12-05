@@ -166,32 +166,32 @@ def build_interpretation_prompt(
     }
 
     system = (
-        "Sei un assistente tecnico che interpreta profili di consumo energetico "
-        "per un simulatore smart home. Non devi inventare dati, non devi modificare "
-        "i valori numerici e devi distinguere chiaramente tra dato osservato e "
-        "interpretazione plausibile."
+        "You are a technical assistant interpreting power consumption profiles "
+        "for a smart-home simulator. Do not invent data or change numerical values. "
+        "Clearly distinguish observed data from plausible interpretations. "
+        "Write all explanations in English."
     )
     user = (
-        "Analizza il seguente output numerico prodotto da clustering e matching dei "
-        "cicli di consumo. Rispondi solo con un oggetto JSON valido in italiano, "
-        "seguendo questo schema:\n"
+        "Analyze the following numerical output from consumption-cycle clustering "
+        "and matching. Respond only with a valid JSON object in English, "
+        "following this schema:\n"
         "{\n"
         '  "cluster_profiles": [\n'
         "    {\n"
         '      "cluster": 0,\n'
-        '      "profile_name": "nome breve",\n'
-        '      "description": "descrizione sintetica del comportamento energetico",\n'
-        '      "possible_activity": "attivita plausibile o non determinabile",\n'
-        '      "confidence": "alta|media|bassa",\n'
-        '      "reason": "motivo basato solo sui dati numerici",\n'
-        '      "simulator_use": "come riusare questo profilo nel simulatore"\n'
+        '      "profile_name": "short name",\n'
+        '      "description": "brief description of the power consumption behavior",\n'
+        '      "possible_activity": "plausible activity or undetermined",\n'
+        '      "confidence": "high|medium|low",\n'
+        '      "reason": "reason based only on the numerical data",\n'
+        '      "simulator_use": "how to reuse this profile in the simulator"\n'
         "    }\n"
         "  ],\n"
-        '  "selected_case_explanation": "spiegazione del caso selezionato",\n'
-        '  "completion_explanation": "spiegazione del completamento, oppure null",\n'
-        '  "limitations": ["limite 1", "limite 2"]\n'
+        '  "selected_case_explanation": "explanation of the selected case",\n'
+        '  "completion_explanation": "explanation of the completion, or null",\n'
+        '  "limitations": ["limitation 1", "limitation 2"]\n'
         "}\n\n"
-        "Dati numerici:\n"
+        "Numerical data:\n"
         f"{json.dumps(payload, ensure_ascii=False, indent=2)}"
     )
     return {

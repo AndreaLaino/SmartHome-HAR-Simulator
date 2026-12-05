@@ -152,6 +152,7 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIsInstance(self.ctx.canvas, tk.Canvas)
         self.assertIsInstance(self.ctx.timer_frame, tk.Frame)
         self.assertIsInstance(self.ctx.scenario_menu, tk.Menu)
+        self.assertIsInstance(self.ctx.training_menu, tk.Menu)
         self.assertEqual(self.ctx.simulation_menu.entrycget("Manual", "state"), "normal")
         self.assertTrue(self.ctx.canvas.bind("<Button-1>"))
         original_frame, original_canvas = self.ctx.home_frame, self.ctx.canvas
@@ -164,6 +165,43 @@ class TkSmokeTests(unittest.TestCase):
         self.pump()
         self.assertTrue(self.ctx.canvas._show_grid)
         self.assertTrue(preferences.load_preferences(self.root / "settings.json")["show_grid"])
+
+    def test_training_menu_groups_har_and_routines_after_scenario_in_requested_order(self):
+        menubar = self.window.nametowidget(self.window.cget("menu"))
+        self.assertEqual([menubar.entrycget(index, "label") for index in range(menubar.index("end") + 1)
+                          if menubar.type(index) == "cascade"],
+                         ["File", "Settings", "Simulation", "Scenario", "Training"])
+        training = self.window.nametowidget(menubar.entrycget("Training", "menu"))
+        self.assertIs(training, self.ctx.training_menu)
+        labels = [training.entrycget(index, "label") for index in range(training.index("end") + 1)]
+        self.assertEqual(labels, ["Learned activity recognition…", "Generate daily routine…", "Compare houses…"])
+        scenario_labels = [self.ctx.scenario_menu.entrycget(index, "label")
+                           for index in range(self.ctx.scenario_menu.index("end") + 1)
+                           if self.ctx.scenario_menu.type(index) == "command"]
+        self.assertEqual(scenario_labels, ["Add points", "Add devices", "Add walls", "Add doors", "Add sensors", "Recognize rooms"])
+        self.assertIn(training, self.ctx._theme_menus)
+        self.assertEqual(self.ctx.simulation_menu.type(self.ctx.simulation_menu.index("LLM Smart Meter")), "command")
+        with patch("app.ui.learned_har.open_learned_har") as open_har:
+            training.invoke("Learned activity recognition…")
+            open_har.assert_not_called()
+            self.pump()
+            open_har.assert_called_once_with(self.ctx)
+        with patch("app.ui.har_comparison.open_house_comparison") as open_comparison:
+            training.invoke("Compare houses…")
+            open_comparison.assert_not_called()
+            self.pump()
+            open_comparison.assert_called_once_with(self.ctx)
+
+    def test_comparison_menu_opens_a_separate_window_without_starting_training(self):
+        from app.ui.har_comparison import open_house_comparison
+
+        self.ctx.training_menu.invoke("Compare houses…")
+        self.pump()
+        comparison = self.ctx._house_comparison_window
+        self.addCleanup(comparison.close)
+        self.assertEqual(comparison.window.title(), "Compare houses")
+        self.assertIsNone(getattr(self.ctx, "_learned_har_window", None))
+        self.assertIs(open_house_comparison(self.ctx), comparison)
 
     def test_activity_and_confidence_fit_the_panel_after_resizing(self):
         from activity import _learned_activity_text
@@ -272,6 +310,748 @@ class TkSmokeTests(unittest.TestCase):
                 self.assertGreater(timer.winfo_height(), 0)
                 self.assertLessEqual(timer.winfo_y() + timer.winfo_height(), panel.winfo_y())
                 self.assertLessEqual(panel.winfo_y() + panel.winfo_height(), panel.master.winfo_height())
+
+    def test_routine_generator_simplified_controls_and_automatic_preview_reject_stale_invalid_json(self):
+        from app.ui.routine_generator import open_routine_generator
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        routine.window.geometry("900x650")
+        routine.window.deiconify()
+        self.pump()
+        self.assertEqual((routine.seed.get(), routine.sample_seconds.get(), routine.partition.get()),
+                         ("42", "60", "source"))
+        self.assertTrue(routine.train_after_save.get())
+        self.assertEqual([button.cget("text") for button in routine.buttons], [
+            "Propose with Gemini", "Load routine…", "Save routine…", "Generate model & try on map"])
+        for button in routine.buttons:
+            self.assertTrue(button.winfo_ismapped())
+            self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
+                                 routine.window.winfo_rootx() + routine.window.winfo_width())
+            self.assertLessEqual(button.winfo_rooty() + button.winfo_height(),
+                                 routine.window.winfo_rooty() + routine.window.winfo_height())
+        routine.load_example()
+        routine.tabs.select(2)
+        self.pump()
+        self.assertGreater(len(routine.preview.get_children()), 0)
+        routine.tabs.select(routine.editor)
+        self.pump()
+        routine.editor.delete("1.0", tk.END)
+        routine.editor.insert("1.0", "{")
+        routine.tabs.select(2)
+        self.pump()
+        self.assertEqual(routine.preview.get_children(), ())
+        self.assertIn("Preview unavailable", routine.preview_note.get("1.0", "end-1c"))
+        self.assertIn("Invalid JSON", routine.status.get())
+        with patch.object(routine, "_worker") as worker:
+            routine.generate_button.invoke()
+            worker.assert_not_called()
+        self.assertEqual(har_storage.list_sessions(), [])
+        routine.load_example()
+        routine.tabs.select(2)
+        self.pump()
+        self.assertGreater(len(routine.preview.get_children()), 0)
+        self.assertIn("Routine validated", routine.status.get())
+
+    def test_manual_har_receives_the_start_hour_and_rollover_instead_of_elapsed_time_as_clock(self):
+        from datetime import timedelta
+        from activity import process_activities
+
+        self.load_home()
+        self.ctx.simulation_menu.invoke("Manual")
+        self.pump()
+        timer = self.ctx.timer_app_instance
+        timer.start_hour_entry.delete(0, tk.END)
+        timer.start_hour_entry.insert(0, "23:59")
+        timer.start_stop()
+        timer.elapsed_time = timedelta(seconds=2)
+        with patch("har.runtime.process_frame", return_value={"status": "no_model", "activities": []}) as process:
+            process_activities(None, timer, self.ctx.house_state.sensor_states(),
+                               self.ctx.house_state, self.ctx._manual_runtime_sources)
+        self.assertEqual(process.call_args.args[3], 120)
+        self.assertEqual(process.call_args.kwargs["clock_seconds"], 60)
+        timer.start_stop()
+
+    def test_routine_preview_exposes_explicit_time_limits_in_english(self):
+        from app.ui.routine_generator import open_routine_generator
+        from har.routines import example_plan
+        from har.runtime import current_runtime
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        plan = example_plan(current_runtime(self.ctx), routine.catalogue)
+        plan["periods"] = [period for period in plan["periods"] if period["labels"]]
+        plan["periods"][0]["time_policy"] = "strict"
+        routine._set_plan(plan)
+        routine.validate()
+        self.pump()
+        rows = [routine.preview.item(iid, "values") for iid in routine.preview.get_children()]
+        self.assertEqual(rows[0][4], "Only these hours")
+
+    def test_routine_generator_local_example_save_load_and_generation_leave_house_untouched(self):
+        from app.ui.routine_generator import open_routine_generator
+
+        self.load_home()
+        before = copy.deepcopy((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config))
+        self.ctx.training_menu.invoke("Generate daily routine…")
+        self.pump()
+        routine = self.ctx._routine_generator_window
+        self.addCleanup(routine.close)
+        self.assertIs(open_routine_generator(self.ctx), routine)
+        routine.window.geometry("900x650")
+        self.pump()
+        for button in routine.buttons:
+            self.assertTrue(button.winfo_ismapped())
+            self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
+                                 routine.window.winfo_rootx() + routine.window.winfo_width())
+        routine.load_example()
+        routine.validate()
+        self.assertGreater(len(routine.preview.get_children()), 0)
+        routine.api_key.set("NOT_TO_BE_SAVED")
+        path = self.root / "routine.json"
+        with patch("app.ui.routine_generator.ask_save_file", return_value=str(path)):
+            routine.save()
+        self.assertNotIn("NOT_TO_BE_SAVED", path.read_text())
+        with patch("app.ui.routine_generator.ask_open_file", return_value=str(path)):
+            routine.load()
+        routine.sample_seconds.set("300")
+        routine.train_after_save.set(False)
+        routine.generate()
+        deadline = time.monotonic() + 10
+        while routine._busy and time.monotonic() < deadline:
+            self.pump()
+            time.sleep(.01)
+        self.pump()
+        self.assertFalse(routine._busy)
+        self.assertIn("Saved", routine.status.get())
+        sessions = har_storage.list_sessions()
+        self.assertEqual(len(sessions), 1)
+        self.assertEqual(sessions[0]["provenance"], "scripted-synthetic")
+        self.assertIn("frame_encoding", har_storage.read_json(har_storage.session_path(sessions[0]["session_id"])))
+        self.assertEqual((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config), before)
+        self.assertIsNone(getattr(self.ctx, "timer_app_instance", None))
+
+    def test_routine_generator_shows_active_house_and_blocks_proposal_for_empty_map(self):
+        from app.ui.routine_generator import open_routine_generator
+
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        self.pump()
+        self.assertTrue(routine.house_heading.winfo_ismapped())
+        self.assertEqual(routine.house_heading.cget("text"), "Active house: House (unsaved)")
+        routine.api_key.set("")
+        with patch("har.routine_llm.requests.post") as post:
+            routine.buttons[0].invoke()
+            self._wait_for_routine(routine)
+        post.assert_not_called()
+        self.assertIn("active house has no usable objects", routine.status.get())
+
+        self.load_home()
+        self.assertTrue(routine._closed)
+        loaded = open_routine_generator(self.ctx)
+        self.addCleanup(loaded.close)
+        self.assertEqual(loaded.house_heading.cget("text"), "Active house: smoke-home")
+        self.ctx.har_config["house_label"] = "Casa di Teo"
+        self.assertIs(open_routine_generator(self.ctx), loaded)
+        self.assertEqual(loaded.house_heading.cget("text"), "Active house: Casa di Teo")
+
+    def test_routine_generator_gemini_worker_returns_to_ui_and_house_change_closes_window(self):
+        from app.ui.routine_generator import open_routine_generator
+        from har.routines import example_plan
+        from har.runtime import current_runtime
+        import threading
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        value = example_plan(current_runtime(self.ctx), routine.catalogue)
+        routine.api_key.set("FAKE")
+        main_thread = threading.get_ident()
+        called = []
+
+        def propose(*args, **kwargs):
+            called.append(threading.get_ident())
+            return {"plan": value, "provider": "gemini", "model": "test-model"}
+
+        with patch("har.routine_llm.suggest_plan", side_effect=propose):
+            routine.propose()
+            deadline = time.monotonic() + 5
+            while routine._busy and time.monotonic() < deadline:
+                self.pump()
+                time.sleep(.01)
+        self.assertTrue(called)
+        self.assertNotEqual(called[0], main_thread)
+        self.assertEqual(routine._plan()["name"], value["name"])
+        self.assertEqual(routine.planning["provider"], "gemini")
+        scenario._clear_scenario(self.ctx, self.ctx.canvas)
+        self.pump()
+        self.assertTrue(routine._closed)
+        self.assertIsNone(self.ctx._routine_generator_window)
+
+    def test_routine_generator_displays_sanitized_google_error_and_allows_retry(self):
+        from app.ui.routine_generator import open_routine_generator
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        routine.api_key.set("PRIVATE_TEST_KEY")
+        response = SimpleNamespace(status_code=400, json=lambda: {"error": {
+            "status": "INVALID_ARGUMENT", "message": "API key not valid: PRIVATE_TEST_KEY",
+            "details": [{"reason": "API_KEY_INVALID"}]}})
+        with patch("har.routine_llm.requests.post", return_value=response):
+            routine.propose()
+            deadline = time.monotonic() + 5
+            while routine._busy and time.monotonic() < deadline:
+                self.pump()
+                time.sleep(.01)
+        self.assertFalse(routine._busy)
+        self.assertIn("API_KEY_INVALID", routine.status.get())
+        self.assertNotIn("PRIVATE_TEST_KEY", routine.status.get())
+        self.assertTrue(all(str(button.cget("state")) == "normal" for button in routine.buttons))
+        self.assertEqual(har_storage.list_sessions(), [])
+
+    def test_routine_activity_policy_blocks_new_proposals_until_enabled_and_registers_only_saved_examples(self):
+        import json
+        import threading
+
+        routine = self._routine_training_house(source_count=0)
+        har_storage.save_activity_names(["cooking"])
+        routine.window.geometry("900x650")
+        routine.window.deiconify()
+        self.pump()
+        self.assertTrue(routine.allow_new_activities.get())
+        self.assertTrue(routine.new_activity_option.winfo_ismapped())
+        self.assertLessEqual(routine.new_activity_option.winfo_rooty() + routine.new_activity_option.winfo_height(),
+                             routine.window.winfo_rooty() + routine.window.winfo_height())
+        value = routine._plan()
+        value["periods"] = value["periods"][:1]
+        value["periods"][0]["labels"] = ["baking bread"]
+        routine.api_key.set("FAKE_POLICY_KEY")
+        routine.allow_new_activities.set(False)
+        started, release = threading.Event(), threading.Event()
+        response = SimpleNamespace(status_code=200, json=lambda: {"candidates": [{
+            "finishReason": "STOP", "content": {"parts": [{"text": json.dumps(value)}]}}]})
+
+        def respond(*_args, **_kwargs):
+            started.set()
+            if not release.wait(5):
+                raise AssertionError("Test did not release the mocked Gemini response")
+            return response
+
+        with patch("har.routine_llm.requests.post", side_effect=respond) as post:
+            routine.propose()
+            try:
+                self.assertTrue(started.wait(2))
+                self.assertEqual(str(routine.new_activity_option.cget("state")), "disabled")
+                # Programmatic changes cannot change a request's captured policy.
+                routine.allow_new_activities.set(True)
+            finally:
+                release.set()
+            self._wait_for_routine(routine)
+        post.assert_called_once()
+        self.assertIn("needs correction", routine.status.get())
+        self.assertEqual(json.loads(routine.editor.get("1.0", "end-1c")), value)
+        self.assertEqual(har_storage.load_activity_names(), ["cooking"])
+        self.assertEqual(har_storage.list_sessions(), [])
+        self.assertEqual(str(routine.new_activity_option.cget("state")), "normal")
+        routine.allow_new_activities.set(False)
+        with self.assertRaises(ValueError):
+            routine.generate()
+        routine.allow_new_activities.set(True)
+        routine.validate()
+        self.assertEqual(har_storage.load_activity_names(), ["cooking"])
+        routine.train_after_save.set(False)
+        routine.generate()
+        self._wait_for_routine(routine)
+        self.assertEqual(har_storage.load_activity_names(), ["cooking", "baking bread"])
+        sessions = har_storage.list_sessions()
+        self.assertEqual(len(sessions), 1)
+        self.assertTrue(sessions[0]["generator"]["planning"]["allow_new_activities"])
+
+    def test_routine_activity_policy_persists_and_a_new_english_activity_trains_and_recognizes(self):
+        self.window.geometry("1480x900")
+        self.window.deiconify()
+        routine = self._routine_training_house(source_count=0)
+        har_storage.save_activity_names(["cooking"])
+        routine.allow_new_activities.set(False)
+        routine.api_key.set("PRIVATE_POLICY_KEY_NOT_SAVED")
+        path = self.root / "routine-policy.json"
+        with patch("app.ui.routine_generator.ask_save_file", return_value=str(path)):
+            routine.save()
+        saved = har_storage.read_json(path)
+        self.assertIs(saved["planning"]["allow_new_activities"], False)
+        self.assertNotIn("PRIVATE_POLICY_KEY_NOT_SAVED", path.read_text())
+        routine.allow_new_activities.set(True)
+        with patch("app.ui.routine_generator.ask_open_file", return_value=str(path)):
+            routine.load()
+        self.assertFalse(routine.allow_new_activities.get())
+        saved["planning"].pop("allow_new_activities")
+        legacy = self.root / "legacy-routine-policy.json"
+        har_storage.atomic_json(legacy, saved)
+        for current in (True, False):
+            routine.allow_new_activities.set(current)
+            with patch("app.ui.routine_generator.ask_open_file", return_value=str(legacy)):
+                routine.load()
+            self.assertIs(routine.allow_new_activities.get(), current)
+
+        value = routine._plan()
+        value["periods"] = value["periods"][:1]
+        value["periods"][0]["labels"] = ["baking bread"]
+        routine._set_plan(value)
+        routine.allow_new_activities.set(True)
+        custom_path = self.root / "custom-activity-routine.json"
+        with patch("app.ui.routine_generator.ask_save_file", return_value=str(custom_path)):
+            routine.save()
+        self.assertIs(har_storage.read_json(custom_path)["planning"]["allow_new_activities"], True)
+        self.assertEqual(har_storage.load_activity_names(), ["cooking"])
+        with patch("app.ui.learned_har.ask_model_name", return_value="New English activity comparison"), \
+                patch("sensor._get_llm_smartmeter_consumption", return_value=None):
+            routine.generate()
+            self._wait_for_routine(routine)
+            self.assertIsNone(getattr(self.ctx, "_learned_har_window", None))
+            model = har_storage.list_models()[0]
+            self.assertEqual(model["labels"], ["baking bread"])
+            self.assertEqual(self.ctx.har_config["model_id"], model["model_id"])
+            self.assertIn("baking bread", har_storage.load_activity_names())
+            x, y = to_canvas(self.ctx.canvas, 100, 100)
+            interaction(self.ctx.canvas, self.ctx.timer_app_instance, SimpleNamespace(x=x, y=y),
+                        self.ctx.activity_label, self.ctx.house_state, self.ctx._manual_runtime_sources)
+            self.ctx.timer_app_instance.advance_button.invoke()
+            self.pump()
+            for prediction in self.ctx.house_state.activity_state()["har_prediction"]["comparisons"].values():
+                self.assertIn("baking bread", prediction["activities"])
+
+    def test_gemini_skips_unknown_labelled_periods_and_saved_gaps_are_not_negative_examples(self):
+        import json
+
+        routine = self._routine_training_house(source_count=0)
+        value = {"schema_version": 1, "name": "Partly supported day", "assumptions": [], "periods": [
+            {"start": "07:00", "end": "08:00", "labels": ["cooking"], "mode": "use",
+             "category": "Device_Cooking", "device_type": "Oven"},
+            {"start": "17:00", "end": "19:00", "labels": ["working"], "mode": "unknown",
+             "category": None, "device_type": None},
+        ]}
+        response = SimpleNamespace(status_code=200, json=lambda: {"candidates": [{
+            "finishReason": "STOP", "content": {"parts": [{"text": json.dumps(value)}]}}]})
+        routine.api_key.set("FAKE_KEY")
+        with patch("har.routine_llm.requests.post", return_value=response) as post:
+            routine.propose()
+            self._wait_for_routine(routine)
+            self.assertEqual(len(routine._plan()["periods"]), 1)
+            self.assertIn("skipped", routine.status.get())
+            self.assertIn("working", " ".join(routine._plan()["assumptions"]))
+            routine.tabs.select(2)
+            self.pump()
+            self.assertEqual(len(routine.preview.get_children()), 1)
+            # An older, already generated draft is cleaned without another API call.
+            routine._set_plan(value)
+            routine.train_after_save.set(False)
+            routine.generate()
+            self._wait_for_routine(routine)
+            self.assertEqual(len(json.loads(routine.editor.get("1.0", "end-1c"))["periods"]), 1)
+            post.assert_called_once()
+        session = har_storage.list_sessions()[0]
+        self.assertIsNone(next(frame for frame in session["frames"] if frame["time_seconds"] == 17 * 3600)["labels"])
+        self.assertNotIn("working", har_storage.load_activity_names())
+        self.assertIsNone(self.ctx.har_config["model_id"])
+
+    def test_invalid_gemini_proposal_stays_editable_and_cannot_generate_until_corrected(self):
+        from app.ui.routine_generator import open_routine_generator
+        from har.routines import example_plan
+        from har.runtime import current_runtime
+        import json
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        invalid = example_plan(current_runtime(self.ctx), routine.catalogue)
+        invalid["periods"][0].update(mode="idle", category=None)
+        routine.api_key.set("PRIVATE_TEST_KEY")
+        response = SimpleNamespace(status_code=200, json=lambda: {"candidates": [{
+            "finishReason": "STOP", "content": {"parts": [{"text": json.dumps(invalid)}]}}]})
+        with patch("har.routine_llm.requests.post", return_value=response) as post:
+            routine.propose()
+            deadline = time.monotonic() + 5
+            while routine._busy and time.monotonic() < deadline:
+                self.pump()
+                time.sleep(.01)
+        self.assertFalse(routine._busy)
+        self.assertEqual(json.loads(routine.editor.get("1.0", "end-1c")), invalid)
+        self.assertIn("needs correction", routine.status.get())
+        self.assertNotIn("PRIVATE_TEST_KEY", routine.status.get())
+        with self.assertRaisesRegex(ValueError, "No supported labelled activities"):
+            routine.generate()
+        self.assertEqual(har_storage.list_sessions(), [])
+        invalid["periods"][0].update(mode="use", category="Device_Cooking")
+        routine._set_plan(invalid)
+        routine.validate()
+        self.assertGreater(len(routine.preview.get_children()), 0)
+        post.assert_called_once()
+
+    def test_routine_generator_invalid_plan_does_not_create_a_session(self):
+        from app.ui.routine_generator import open_routine_generator
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        routine.editor.insert("1.0", '{"invalid": true}')
+        routine._safe(routine.generate)
+        self.assertIn("schema", routine.status.get())
+        self.assertFalse(routine._busy)
+        self.assertEqual(har_storage.list_sessions(), [])
+
+    def test_closing_routine_generator_cancels_pending_session_save(self):
+        from app.ui.routine_generator import open_routine_generator
+        import threading
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        routine.load_example()
+        started, release = threading.Event(), threading.Event()
+
+        def generate(*args, **kwargs):
+            started.set()
+            if not release.wait(5):
+                raise AssertionError("Test did not release the generator")
+            yield {"generator": {}}
+
+        with patch("app.ui.routine_generator.generate_source_sessions", side_effect=generate), \
+                patch("app.ui.routine_generator.storage.save_session") as save:
+            routine.generate()
+            self.assertTrue(started.wait(2))
+            routine.close()
+            release.set()
+            result, error = routine._jobs.get(timeout=5)
+            self.assertIsNone(error)
+            self.assertIsNone(result)
+            save.assert_not_called()
+        self.pump()
+
+    def _routine_training_house(self, source_count=2):
+        from app.ui.routine_generator import open_routine_generator
+        from har.routines import example_plan, generate_session
+        from har.runtime import current_runtime
+
+        self.load_home()
+        self.ctx.read_sensors[0].direction = 45
+        self.ctx.read_sensors.append(Sensor("routine-meter", 100, 100, "Smart Meter", 0, 2500, 1, 0,
+                                            associated_device="oven"))
+        runtime = current_runtime(self.ctx)
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        value = example_plan(runtime, routine.catalogue)
+        for seed in range(10, 10 + source_count):
+            session = generate_session(value, runtime, routine.catalogue, seed=seed, sample_seconds=300)
+            har_storage.save_session(session, compact=True)
+        routine._set_plan(value)
+        routine.sample_seconds.set("300")
+        return routine
+
+    def _wait_for_routine(self, routine):
+        deadline = time.monotonic() + 15
+        while routine._busy and time.monotonic() < deadline:
+            self.pump()
+            time.sleep(.01)
+        self.pump()
+        self.assertFalse(routine._busy)
+        self.assertIsNone(routine._loading_window)
+
+    def test_routine_loading_bar_updates_on_ui_thread_and_failure_restores_the_generator(self):
+        import threading
+
+        self.window.deiconify()
+        routine = self._routine_training_house(source_count=0)
+        previous_model = "a" * 32
+        self.ctx.har_config["model_id"] = previous_model
+        released, started = threading.Event(), threading.Event()
+        self.addCleanup(released.set)
+        main_thread = threading.get_ident()
+        changes = []
+        routine.progress.trace_add("write", lambda *_: changes.append((threading.get_ident(), routine.progress.get())))
+
+        def fail(*args, **kwargs):
+            routine._report_progress(12)
+            started.set()
+            released.wait(5)
+            raise ValueError("Forced generation failure")
+
+        with patch("app.ui.routine_generator.generate_source_sessions", side_effect=fail), \
+                patch("app.ui.learned_har.open_learned_har") as open_training:
+            routine.generate()
+            self.assertTrue(started.wait(3))
+            observed = {}
+
+            def inspect_loading():
+                try:
+                    loading = routine._loading_window
+                    observed.update(mapped=bool(loading.winfo_ismapped()),
+                                    grabbed=loading.grab_current() == loading,
+                                    state=routine.window.state(), progress=routine.progress.get())
+                    routine._safe(lambda: self.fail("A second operation cannot start while loading"))
+                    observed["loading_retained"] = routine._loading_window is loading
+                finally:
+                    released.set()
+
+            self.window.after(250, inspect_loading)
+            self._wait_for_routine(routine)
+            open_training.assert_not_called()
+        self.assertEqual(observed, {"mapped": True, "grabbed": True, "state": "withdrawn", "progress": 12,
+                                    "loading_retained": True})
+        self.assertTrue(changes)
+        self.assertTrue(all(thread == main_thread for thread, _value in changes))
+        self.assertEqual(routine.window.state(), "normal")
+        self.assertIn("Forced generation failure", routine.status.get())
+        self.assertEqual(self.ctx.har_config["model_id"], previous_model)
+        self.assertEqual(har_storage.list_sessions(), [])
+
+    def test_routine_input_warning_is_rendered_before_worker_continues_and_survives_preview_refresh(self):
+        import threading
+
+        routine = self._routine_training_house(source_count=0)
+        routine._diagnostic_plan = routine.validate()
+        routine._show_loading()
+        rendered = threading.Event()
+        seen = []
+        report = {"warnings": [{"activity": "cooking", "message": "Cooking inputs overlap with no tracked activity."}]}
+        original = routine._apply_input_diagnostics
+        main_thread = threading.get_ident()
+
+        def display(value):
+            # The modal owns focus: do not rewrite the withdrawn Preview Text.
+            with patch.object(routine.preview_note, "insert", side_effect=AssertionError("Hidden Preview update")):
+                original(value)
+            seen.append((threading.get_ident(), routine._diagnostic_box.get("1.0", "end-1c")))
+            self.assertEqual(str(routine._diagnostic_box["state"]), "disabled")
+            rendered.set()
+
+        def job():
+            routine._report_input_diagnostics(report)
+            self.assertTrue(rendered.is_set())
+            return True
+
+        with patch.object(routine, "_apply_input_diagnostics", side_effect=display):
+            routine._worker(job, lambda _result: routine._finish_loading(restore=True))
+            self._wait_for_routine(routine)
+        self.assertEqual(seen[0][0], main_thread)
+        self.assertIn("Cooking inputs overlap", seen[0][1])
+        from app.ui.routine_generator import open_routine_generator
+
+        self.assertIs(open_routine_generator(self.ctx), routine)
+        self.assertIn("Cooking inputs overlap", routine.preview_note.get("1.0", "end-1c"))
+
+    def test_closing_generator_cancels_pending_input_warning_without_starting_fit(self):
+        import threading
+
+        routine = self._routine_training_house(source_count=0)
+        finished, fitted = threading.Event(), threading.Event()
+        errors = []
+
+        def work():
+            try:
+                routine._report_input_diagnostics({"warnings": []})
+                fitted.set()
+            except RuntimeError as error:
+                errors.append(str(error))
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        routine.close()
+        self.assertTrue(finished.wait(3))
+        thread.join(1)
+        self.assertFalse(fitted.is_set())
+        self.assertEqual(errors, ["Model preparation cancelled."])
+
+    def test_closing_loading_bar_cancels_training_before_model_save_and_activation(self):
+        import threading
+
+        routine = self._routine_training_house(source_count=3)
+        sessions = har_storage.list_sessions()
+        started, released, finished = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(released.set)
+
+        def train(*args, progress, **kwargs):
+            try:
+                progress(0, 1)
+                started.set()
+                released.wait(5)
+                progress(1, 1)
+                self.fail("Cancelled training must stop before returning a model")
+            finally:
+                finished.set()
+
+        with patch("app.ui.learned_har.ask_model_name", return_value="Cancelled model"), \
+                patch("har.learning.train_comparison", side_effect=train), \
+                patch("app.ui.routine_generator.storage.save_model") as save_model:
+            routine._train_and_try(self.ctx.har_config["house_id"], sessions, [])
+            self.assertTrue(started.wait(3))
+            loading = routine._loading_window
+            routine.close()
+            released.set()
+            self.assertTrue(finished.wait(3))
+            save_model.assert_not_called()
+        self.assertFalse(loading.winfo_exists())
+        self.assertIsNone(self.ctx._routine_generator_window)
+        self.assertIsNone(self.ctx.har_config["model_id"])
+        self.assertEqual(len(har_storage.list_sessions()), 3)
+
+    def test_generated_source_data_trains_activates_and_recognizes_manual_interaction(self):
+        import csv
+        import json
+
+        self.window.geometry("1480x900")
+        self.window.deiconify()
+        routine = self._routine_training_house(source_count=0)
+        self.assertEqual(har_storage.list_sessions(), [])
+        self.assertTrue(routine.train_after_save.get())
+        proposed = routine._plan()
+        proposed["periods"] = proposed["periods"][:1]
+        proposed["periods"][0]["require_device_on"] = True
+        proposed["periods"][0]["require_presence"] = False
+        routine.api_key.set("FAKE_TEST_KEY")
+        response = SimpleNamespace(status_code=200, json=lambda: {"candidates": [{
+            "finishReason": "STOP", "content": {"parts": [{"text": json.dumps(proposed)}]}}]})
+        list_saved_models = har_storage.list_models
+        with patch("app.ui.learned_har.ask_model_name", return_value="Generated routine comparison"), \
+                patch("sensor._get_llm_smartmeter_consumption", return_value=None), \
+                patch("har.routine_llm.requests.post", return_value=response) as post, \
+                patch.object(har_storage, "list_sessions", wraps=har_storage.list_sessions) as read_sessions, \
+                patch.object(har_storage, "list_models", side_effect=AssertionError("Model trees loaded just for names")):
+            routine.propose()
+            self._wait_for_routine(routine)
+            routine.generate()
+            self._wait_for_routine(routine)
+            self.assertIsNone(getattr(self.ctx, "_learned_har_window", None))
+            self.assertEqual(routine.progress.get(), 100)
+            self.assertEqual(routine.window.state(), "withdrawn")
+            read_sessions.assert_not_called()
+            models = list_saved_models()
+            self.assertEqual(len(models), 1, routine.status.get())
+            model = models[0]
+            self.assertEqual(model["display_name"], "Generated routine comparison")
+            folder = har_storage.house_directory("models", model["source_house_id"], model["source_house_label"])
+            model_path = folder / f"{model['model_id']}.json"
+            self.assertTrue(model_path.is_file())
+            with har_storage.sensor_csv_path(model_path).open(encoding="utf-8-sig", newline="") as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual((row["Activity"], row["routine-meter"]), ("cooking", "on"))
+            self.assertEqual(self.ctx.har_config["model_id"], model["model_id"])
+            self.assertEqual(set(model["models"]), {"random_forest", "gradient_boosting"})
+            self.assertTrue(self.ctx.timer_app_instance.is_running)
+            self.assertEqual(self.ctx._canvas_mode, "manual")
+            self.assertTrue(self.ctx.canvas.bind("<Button-1>"))
+            x, y = to_canvas(self.ctx.canvas, 100, 100)
+            interaction(self.ctx.canvas, self.ctx.timer_app_instance, SimpleNamespace(x=x, y=y),
+                        self.ctx.activity_label, self.ctx.house_state, self.ctx._manual_runtime_sources)
+            self.ctx.timer_app_instance.advance_button.invoke()
+            self.pump()
+            predictions = self.ctx.house_state.activity_state()["har_prediction"]["comparisons"]
+            for result in predictions.values():
+                self.assertIn("cooking", result["activities"])
+            sessions = har_storage.list_sessions()
+            self.assertEqual(len(sessions), 9)
+            used = set().union(*(set(model[field]) for field in (
+                "source_training_sessions", "source_validation_sessions", "source_test_sessions")))
+            self.assertEqual(used, {session["session_id"] for session in sessions})
+            self.assertTrue(all("source_batch" in session["generator"] for session in sessions))
+            post.assert_called_once()
+
+    def test_data_only_and_target_generation_never_train_and_saved_training_still_needs_independent_runs(self):
+        routine = self._routine_training_house(source_count=0)
+        routine.train_after_save.set(False)
+        with patch("app.ui.routine_generator.storage.save_model") as save_model:
+            routine.generate()
+            self._wait_for_routine(routine)
+            routine.train_saved()
+            self._wait_for_routine(routine)
+            self.assertIn("1/3 independent", routine.status.get())
+            routine.train_after_save.set(True)
+            routine.partition.set("target")
+            routine.generate()
+            self._wait_for_routine(routine)
+            save_model.assert_not_called()
+        self.assertEqual(len(har_storage.list_sessions()), 2)
+        self.assertIsNone(self.ctx.har_config["model_id"])
+        self.assertIsNone(getattr(self.ctx, "timer_app_instance", None))
+
+    def test_cancelled_training_keeps_session_and_retry_reuses_identical_observations(self):
+        routine = self._routine_training_house(source_count=0)
+        with patch("app.ui.learned_har.ask_model_name", return_value=None):
+            routine.generate()
+            self._wait_for_routine(routine)
+            self.assertIsNone(getattr(self.ctx, "_learned_har_window", None))
+            self.assertEqual(routine.window.state(), "normal")
+            self.assertIn("Training cancelled", routine.status.get())
+            original = {session["session_id"] for session in har_storage.list_sessions()}
+            self.assertEqual(len(original), 9)
+            routine.generate()
+            self._wait_for_routine(routine)
+            self.assertEqual({session["session_id"] for session in har_storage.list_sessions()}, original)
+            routine.train_saved()
+            self._wait_for_routine(routine)
+            self.assertEqual({session["session_id"] for session in har_storage.list_sessions()}, original)
+        self.assertEqual(har_storage.list_models(), [])
+        self.assertIsNone(self.ctx.har_config["model_id"])
+
+    def test_automatic_model_preserves_older_recordings_and_survives_optional_tree_export_failure(self):
+        from har.demo import demo_sessions
+        from har.learning import evaluate_model
+
+        routine = self._routine_training_house(source_count=1)
+        original = har_storage.list_sessions()[0]
+        original_path = har_storage.session_path(original["session_id"])
+        original_bytes = original_path.read_bytes()
+        target = next(item for item in demo_sessions(sessions_per_house=3) if item["partition"] == "target")
+        har_storage.save_session(target, compact=True)
+        routine.export_trees.set(True)
+        with patch("app.ui.learned_har.ask_model_name", return_value="New routine batch") as ask_name, \
+                patch("har.tree_export.export_tree_images", side_effect=OSError("Forced tree export failure")) as export, \
+                patch.object(har_storage, "load_session", wraps=har_storage.load_session) as load_session:
+            routine.generate()
+            self._wait_for_routine(routine)
+            export.assert_called_once()
+            self.assertIs(ask_name.call_args.kwargs["export_trees"], routine.export_trees)
+        self.assertIsNone(getattr(self.ctx, "_learned_har_window", None))
+        models = har_storage.list_models()
+        self.assertEqual(len(models), 1, routine.status.get())
+        used = set().union(*(set(models[0][field]) for field in (
+            "source_training_sessions", "source_validation_sessions", "source_test_sessions")))
+        self.assertEqual(len(used), 9)
+        self.assertNotIn(original["session_id"], used)
+        self.assertCountEqual([call.args[0] for call in load_session.call_args_list], [*used, target["session_id"]])
+        self.assertEqual(original_path.read_bytes(), original_bytes)
+        sessions = har_storage.list_sessions()
+        self.assertEqual(len(sessions), 11)
+        self.assertEqual(self.ctx.har_config["model_id"], models[0]["model_id"])
+        report = har_storage.read_json(har_storage.DATA_DIR / "reports" / f"{models[0]['model_id']}_evaluation.json")
+        self.assertEqual(report, evaluate_model(models[0], sessions))
+        self.assertTrue(all(result["target_sessions"] == 1 for result in report["algorithms"].values()))
+        self.assertIn("Tree export incomplete", routine.status.get())
+        self.assertEqual(routine.window.state(), "normal")
+
+    def test_late_training_completion_cannot_activate_in_another_house(self):
+        routine = self._routine_training_house(source_count=3)
+        sessions = har_storage.list_sessions()
+        callbacks = []
+        source_id = self.ctx.har_config["house_id"]
+
+        def worker(job, success):
+            callbacks.append(success)
+
+        with patch("app.ui.learned_har.ask_model_name", return_value="Previous-house model"), \
+                patch.object(routine, "_worker", side_effect=worker):
+            routine._train_and_try(source_id, sessions, [])
+        self.ctx.har_config["house_id"] = "replacement-house"
+        # The training worker returns the model, its sensor CSV and any tree-export error.
+        callbacks[0](({"display_name": "Previous-house model"}, None, None))
+        self._wait_for_routine(routine)
+        self.assertIsNone(self.ctx.har_config["model_id"])
+        self.assertIsNone(getattr(self.ctx, "timer_app_instance", None))
+        self.assertIn("previous house", routine.status.get())
 
     def test_manual_mode_displays_both_saved_algorithms_from_live_observations(self):
         from har.demo import demo_sessions
@@ -1423,7 +2203,10 @@ class TkSmokeTests(unittest.TestCase):
         timer.advance_button.invoke()
         self.pump()
         self.assertEqual(timer.get_simulated_time(), "00:15")
-        self.assertEqual(session["frames"][-1]["time_seconds"], 900)
+        # The clock keeps running between start and advance, so a slow runner
+        # can add a fraction of a simulated second after the 15-minute jump.
+        self.assertGreaterEqual(session["frames"][-1]["time_seconds"], 900)
+        self.assertLess(session["frames"][-1]["time_seconds"], 960)
         saved_obj = next(item for item in session["frames"][-1]["devices"] if item["name"] == "wc")
         self.assertNotIn("power", saved_obj)
         self.assertNotIn("current_consumption", saved_obj)

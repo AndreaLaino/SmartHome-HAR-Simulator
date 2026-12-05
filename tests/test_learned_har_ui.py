@@ -150,6 +150,7 @@ class LearnedHARPresentationTests(unittest.TestCase):
         self.assertEqual(text.count("Coverage (all activities decided): 90.0%"), 2)
         self.assertIn("Record labelled target sessions", format_evaluation({"labelled_samples": 0}))
         self.assertIn("SYNTHETIC DEMONSTRATION", format_evaluation({"labelled_samples": 10, "scope": "synthetic"}))
+        self.assertIn("DATA ORIGIN UNVERIFIED", format_evaluation({"labelled_samples": 10, "scope": "human-labelled"}))
 
 
 @unittest.skipUnless(os.environ.get("SIMULATOR_GUI_TESTS") == "1", "Set SIMULATOR_GUI_TESTS=1 for real Tk tests")
@@ -186,6 +187,36 @@ class LearnedHARWindowTests(unittest.TestCase):
         self.root.update_idletasks()
         self.root.update()
         self.assertEqual(self.errors, [])
+
+    def test_source_input_warning_is_displayed_on_tk_thread_before_fitting_can_continue(self):
+        import threading
+        import time
+
+        rendered = threading.Event()
+        main_thread = threading.get_ident()
+        seen = []
+        report = {"warnings": [{"activity": "relaxing", "message": "Relaxing inputs also occur without a tracked activity."}]}
+        original = self.ui._apply_input_diagnostics
+
+        def display(value):
+            original(value)
+            seen.append(threading.get_ident())
+            rendered.set()
+
+        def job():
+            self.ui._report_input_diagnostics(report)
+            self.assertTrue(rendered.is_set())
+            return True
+
+        with patch.object(self.ui, "_apply_input_diagnostics", side_effect=display):
+            self.ui._run_worker(job, lambda _result: None)
+            deadline = time.monotonic() + 5
+            while self.ui._busy and time.monotonic() < deadline:
+                self.pump()
+                time.sleep(.01)
+        self.assertFalse(self.ui._busy)
+        self.assertEqual(seen, [main_thread])
+        self.assertIn("Relaxing inputs", self.ui.report_text.get("1.0", "end-1c"))
 
     def interact_with_name_dialog(self, callback, *, existing_names=()):
         def interact():
@@ -336,6 +367,27 @@ class LearnedHARWindowTests(unittest.TestCase):
         self.assertEqual(self.ctx.har_config["model_id"], "test_model")
         self.ui.deactivate_model()
         self.assertIsNone(self.ctx.har_config["model_id"])
+
+    def test_opening_uses_only_metadata_and_preserves_names_counts_and_active_selection(self):
+        dictionary = catalogue.load_catalogue()
+        storage.save_session({"schema_version": 1, "session_id": "fast-session", "house_id": "source-house",
+                              "house_label": "Source house", "partition": "source", "catalogue": dictionary,
+                              "frames": []}, compact=True)
+        storage.save_model({"model_id": "fast-model", "source_house_id": "source-house",
+                            "display_name": "Saved model", "trees": []})
+        self.ctx.har_config["model_id"] = "fast-model"
+        self.ui.close()
+        with patch.object(storage, "list_sessions", side_effect=AssertionError("Full sessions loaded while opening")), \
+                patch.object(storage, "list_models", side_effect=AssertionError("Full models loaded while opening")), \
+                patch.object(storage, "validate_session", side_effect=AssertionError("Frames validated while opening")):
+            self.ui = LearnedHARWindow(self.ctx)
+            self.pump()
+            self.ui.refresh_data()
+        self.assertEqual(self.ui.source_houses[self.ui.source.get()], "source-house")
+        self.assertEqual(self.ui.model_choices[self.ui.model.get()], "fast-model")
+        self.assertIn("Saved model", self.ui.model_status.get())
+        self.assertEqual(self.ui.session_summary.get(), "Source sessions: 1 · Target sessions in other houses: 0")
+        self.assertNotIn("frames", self.ui.sessions[0])
 
     def test_session_loading_keeps_tk_responsive_and_reports_read_errors(self):
         self.ui.source_houses = {"Source": "source_house"}
@@ -494,7 +546,9 @@ class LearnedHARWindowTests(unittest.TestCase):
         self.assertRegex(self.ask_name.call_args.kwargs["initial_name"], r"^Source_\[source_h\]_\d{4}-\d{2}-\d{2}_$")
         self.assertIn(model["display_name"], self.ui.model_status.get())
         self.assertEqual(self.ui.model_choices[self.ui.model.get()], model["model_id"])
-        self.assertTrue((storage.DATA_DIR / "models" / f"{model['model_id']}.json").is_file())
+        model_path = storage.DATA_DIR / "models" / f"{model['model_id']}.json"
+        self.assertTrue(model_path.is_file())
+        self.assertTrue(storage.sensor_csv_path(model_path).is_file())
         self.assertTrue(list((storage.DATA_DIR / "reports").glob("*_evaluation.json")))
         dictionary["device_categories"]["Device_Defrosting"] = "Additional appliance capability."
         catalogue.save_catalogue(dictionary)

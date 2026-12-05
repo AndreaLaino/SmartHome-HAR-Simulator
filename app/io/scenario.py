@@ -315,6 +315,9 @@ def _prepare_har_scene_change(ctx: AppContext) -> None:
         except tk.TclError:
             # A previously destroyed Tk window no longer owns editable data.
             ctx._learned_har_window = None
+    routine = getattr(ctx, "_routine_generator_window", None)
+    if routine is not None:
+        routine.close()
 
 
 def _load_scenario(ctx: AppContext, canvas, filename: str) -> None:

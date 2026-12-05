@@ -46,6 +46,12 @@ The application opens the scenario editor. Existing scenarios can be loaded
 from the `File` menu, while the `Scenario` menu can be used to create points,
 walls, doors, sensors, and devices from scratch.
 
+The menu bar is ordered **File → Settings → Simulation → Scenario → Training**.
+The application interface and generated explanations use English; user-entered
+names and activity labels keep their original text.
+**Training** groups learned activity recognition and Gemini-assisted daily routine
+generation, including model training, two-house probes and optional tree images.
+
 On macOS, **Save As** uses the application's file browser. Choose a folder,
 enter the file name, and press **Save**; `.csv` is
 added when no extension is given. Scenario files are replaced only after a complete
@@ -63,7 +69,25 @@ Activity recognition now uses the trained model exclusively. The old appliance-n
 meal-time and entry/exit rules have been removed from `activity.py`; it manages
 model predictions, activity intervals and polling.
 
-Open **Scenario > Learned activity recognition…** to assign shared object
+Recordings are saved in house folders under `har_data/sessions/`. Models from
+**Generate daily routine** and their optional tree images use house folders
+under `har_data/models/`. A short house name and its stable identifier identify
+each folder. Existing flat archives are also readable by session or model ID.
+Each new trained model has a `*_sensor_requirements.csv` beside its JSON file.
+The CSV lists its activities and the sensor names from its source training
+layouts. **Routine objects** and **Routine sensors** report the objects in the
+saved training routine and their linked or covering sensors. A cycle start
+lists the machine and its Smart Meter. A seated activity can list the chair
+and its Weight sensor. These associations provide context for the conditions.
+`on` and `off` are required readings for the condition in that row.
+For a Smart Meter, they mean positive watts and zero watts, respectively.
+`independent` means that condition accepts either reading. Repeated activities
+list alternative conditions. A blank cell indicates an undeclared sensor
+condition or a sensor absent from that source layout. The table describes
+sensor requirements, and activity recognition still uses the trained classifiers
+and any configured time windows.
+
+Open **Training > Learned activity recognition…** to assign shared object
 categories, record observations with human activity labels, and compare Random
 Forest with Gradient Boosting on a source house. Both train one binary classifier
 per activity, using identical features and source session splits. The saved
@@ -93,6 +117,9 @@ Record new independent source sessions and retrain to use these channels;
 earlier recordings lack the coverage snapshots and are treated as unknown.
 The training report shows how many labelled training observations have PIR
 object context. Older saved models retain their original feature schema.
+Explicitly missing presence/load samples also clear cached occupancy in HAR;
+a valid zero remains an observed reading. Manual Weight interactions use the
+configured minimum/maximum scale, matching generated readings and their logs.
 
 For quick recording, click the **graduation hat** in the left toolbar. A panel
 below the map offers activity buttons, **No activity (idle)**, **Add activity**,
@@ -112,14 +139,147 @@ manually into `har_data/` after this import do not add names automatically;
 use **Add activity** for any additional names.
 **Train & models…** opens the existing training tab.
 
+For an experimental text-to-routine workflow, open **Training > Generate daily
+routine…**. Check **Active house** at the top. **Propose with Gemini** checks for
+at least one device or fixture with a device category before sending a request.
+Describe the day in English or Italian. The generator writes new routine text in
+English and preserves existing activity names. Gemini proposes a small
+editable JSON plan; a local virtual generator produces a synthetic HAR session
+for the loaded house. Saved or manually edited JSON routines work without
+credentials. Open **Preview** to validate the routine and review object
+assignments and assumptions; generation also validates before saving any data.
+The Gemini request includes anonymous room associations, meter availability,
+and which PIR can detect someone at each object. Gemini can set `presence_at`
+to the type of fixture the person uses while operating an appliance. For example,
+the TV supplies the power signal while the sofa is the viewing position.
+Gemini can put the PIR covering that position in `presence_sensor`. Preview
+shows the declared location and local PIR name when one was selected.
+Seed 42, one sample per simulated minute, source sessions and automatic training
+are managed internally. Generated sessions use lossless frame deltas to avoid
+repeating unchanged scene data and are expanded when loaded for training.
+**Allow new activities (English)** is checked by default: Gemini may propose
+new English activity names for actions described by the user. Clear it to use
+only saved activity names; a response that invents other labels remains editable
+and must be corrected or explicitly allowed before generating data. Preview lists
+new names, which enter the shared activity list only when generated examples are
+saved. Recognition requires a newly trained model with observable positive and
+negative examples. The saved routine preserves this option. New labels do not
+add simulated body movements or sensor capabilities. Gemini periods that are
+unsupported, unlabelled or invalid are omitted, with an explanation in the
+assumptions; their gaps remain unlabelled rather than negative training examples.
+Valid explicit no-activity periods are preserved. If no supported labelled
+activity remains, model generation cannot proceed. Appliance power alone cannot
+establish that someone performed an activity.
+Automatic routine training, Manual, and Compare houses derive appliance use
+from the same sensor readings, grouped by semantic category. A linked Smart
+Meter supplies the watts and the house map supplies PIR coverage. The default
+appliance-use feature treats presence detected only elsewhere as evidence of
+unattended operation. With no active PIR, the default feature uses measured
+power. Missing wattage leaves use unobserved. Older snapshots that lack
+object-level coverage leave this association unobserved when a PIR is active.
+
+For each labelled electrical `use` period, Gemini chooses the appliance and
+sets `require_device_on` to tell the model whether measured operation is required.
+With `true`, the model checks meter readings for the declared semantic device
+category. With `false`, the classifier learns from observations with no mandatory
+power condition. For required power, `require_presence` specifies whether to
+also require presence. When true, the person's location is the fixture
+specified by `presence_at` in the same room as the appliance, or the appliance
+position when no separate fixture is specified. The model uses a linked Weight
+reading at the fixture when available in the layout, or a PIR covering the
+person's position. With neither sensor at that position, measured power is
+sufficient while no other PIR detects presence. With `false`, the activity's
+classifier uses the linked meter independently of PIR readings. A missing
+required reading leaves the activity uncertain. Regenerate the model after
+editing these settings in the routine JSON.
+
+New routine models also use the **observed simulated clock**. Ordinary routine
+times are flexible habits; only an explicit restriction such as "sleep only
+from 22:00 to 06:00" creates mandatory allowed hours. Gemini marks these periods
+with `time_policy: "strict"`; omitted policies remain `"flexible"` for saved
+routines. Overnight restrictions use two periods split at midnight. **Preview**
+shows which periods impose limits. Conflicting explicit limits require correction.
+Set **Start hour** in Manual before starting a fresh simulation. Recognition uses
+that displayed time, including midnight rollover, separately from elapsed time.
+The generator adds time-matched inactive examples. For metered appliances it
+includes presence near the switched-off appliance and, where a PIR can detect
+presence elsewhere, a powered appliance with the occupant elsewhere.
+Controlled flexible-action experiments are spread over the full day across
+the nine source runs, with matching inactive controls and observable unattended
+controls at those same hours. The original day retains the person's habitual
+times, so evidence from unfamiliar hours can coexist with normal habits. An
+explicit "only" limit excludes that activity outside its allowed windows.
+Missing clocks or missing observations remain uncertain. Clock-aware models
+use feature schema 3, schema 4 with metered appliance-use inputs, schema 5
+with explicit activity presence requirements, or schema 6 with observations
+at a separate fixture. Schema 7 models metered cycle starts using the measured
+power state and time since its change for each planned appliance type. The
+classifier learns the duration of the labelled start from the source examples.
+The rest of the machine's cycle is represented by its running power profile.
+Older models retain their saved feature layout.
+During fitting, three quarters of eligible synthetic training windows receive
+alternative clock times, with their past sensor history and labels preserved.
+Strict actions and their matched controls retain their times. When the routine
+assigns different intentions to the same action pattern, such as two uses of
+the same TV, those windows retain their habit context. Only the source training
+split is augmented; saved recordings and held-out evaluations use their recorded
+clocks. This adds no rows, and the model records the augmentation seed and count.
+Regenerate the examples and model to use this context; earlier elapsed-only
+recordings do not acquire a guessed time of day. Routine-aware metrics and scores
+depend on the person's recorded habits and are identified as such in reports;
+synthetic results are not measurements of recognition on real people.
+**Generate model & try on map** automatically creates nine varied source runs
+and their virtual sensor readings, asks for a model name, trains RF + Gradient
+Boosting, then activates the comparison and starts Manual mode. The routine
+window hides while a loading bar over the simulator tracks completed generation,
+training, saving and optional tree-export work. The full recognition settings
+window is not opened. The model-name dialog still offers tree export; errors or
+cancelled naming restore the routine window and preserve saved examples.
+No prior recordings or manual preparation of sensor examples are required. Each run
+preserves the proposed day and appends controlled experiments: each action alone,
+cycle starts with another cycle already running in varied orders, and explicit
+departures while appliances continue. These examples reduce dependence on a fixed
+routine order, such as recognizing a dishwasher only when a washing machine is
+already running. Experiments include cold starts and short or long absence
+controls; observation history restarts at each experiment boundary. Unspecified gaps in the
+original day stay unlabelled. Supplementary experiments extend the recorded run
+beyond one day and increase training time. All frames in one source run stay in
+the same training, validation or test split. The generator records experiment
+plans, seeds and any impossible overlapping controls it skipped. Batches use a
+new simulation identity so previous recordings and models remain available.
+Source batch version 4 distributes flexible experiments over the day, varies
+strict activities only inside their original
+allowed windows and includes the generated observation digest in the run identity.
+This allows fixed-time passive-object routines to produce distinct source runs;
+changed profile observations create a new run instead of conflicting with an old
+saved simulation. Earlier version-2 and version-3 experiment boundaries remain readable.
+Regenerate the source examples and train a new model to apply the broader clock
+coverage; retraining only the older examples keeps their original timetable bias.
+Training uses this generated batch and preserves older recordings.
+Generation uses metadata summaries to look up existing recordings, loading a
+complete recording only when reusing that exact simulation. Before training,
+the generator fully loads and validates the selected source recordings and the
+other-house targets used for evaluation. The remaining archive entries contribute
+their metadata for identity checks. RF, Gradient Boosting and the evaluation
+report reuse the encoded features within that operation. The cache is discarded
+afterwards.
+To train from existing recordings or record source/target sessions, use
+**Training > Learned activity recognition…** and the recording controls below
+the map. The avatar remains under manual control.
+See [the Italian routine generator guide](docs/routine_generator_it.md) for setup,
+supported actions, and experimental limits.
+
 The panel starts with 12 activity labels: cooking, eating, relaxing, sleeping,
 working, cleaning, laundry, washing dishes, using the bathroom, showering,
 leaving home, and returning home. **No activity (idle)** is a separate option.
 These are recording labels; recognition still requires labelled examples and
 a trained model. Custom labels and names in saved recordings/models are also listed.
 
-The window has three tabs: **Categories**, **Record sessions**, and **Train &
-evaluate**. Training uses at least three independent source simulations; target
+The recognition window has three tabs: **Categories**, **Record sessions**, and
+**Train & evaluate**. Its saved-session and model lists use cached metadata
+summaries without expanding frame-delta recordings. Changed files refresh their
+summaries; training and evaluation still load and validate complete recordings
+in a background worker. Training uses at least three independent source simulations; target
 sessions are reserved for evaluation. **Add synthetic demo sessions** offers a
 scripted trial whose results do not measure accuracy on real people. Model vote
 confidence is uncalibrated and differs from measured test accuracy.
@@ -137,10 +297,77 @@ Training runs in the background; fitting two algorithms takes more time than one
 The JSON report in `har_data/reports/` contains precision, recall, F1 and coverage
 for both models, with source hold-out and target results kept separate. Model
 files preserve source session fingerprints, seed, parameters and sklearn version.
+Before fitting, **Source input check** reports measured sensor histories that
+have conflicting activity labels in the source training split. Warnings appear
+in the routine generator's loading window and Preview, or in the training report
+area of Learned activity recognition. They are nonblocking and are saved as
+`input_diagnostics` in the model and evaluation report; Compare houses exposes
+them under **Model**. Validation and target data do not influence this check.
+The diagnostic compares the full sensor/history inputs and checks the clock
+separately. It distinguishes overlaps that routine times separate from conflicts
+also observed at the same time. Explicitly scripted synthetic readings use small
+noise bands; other recordings require exact model inputs. A valid zero remains
+different from a missing observation. Counts describe overlapping training
+windows, not an error rate or proof of unobservability. Review the labels and
+independent measurements when warnings appear; high model confidence does not
+restore information the available sensors cannot provide. Recognition thresholds
+and decisions continue to come from the trained model. Existing models without
+diagnostics remain loadable; a new training run creates the saved diagnostic.
 Paired live predictions, simulated time, model IDs, and any current recording
 labels are appended to `saves/<session>/har_comparison.jsonl`. Without a labelled
 recording the expected activity is `null`; predictions are never treated as truth.
 The existing Activity Log continues to show Random Forest activity intervals.
+
+**Training > Compare houses…** opens a separate window with two saved CSV scenarios
+or recorded scene snapshots and one saved model. It can be used without opening
+the recognition/training window; closing either window leaves the other usable.
+Opening or refreshing the lists uses cached metadata without expanding all
+recordings or loading all model trees. **Load comparison** reads and validates
+the selected model and recorded scenes in a background worker, so changes to
+their files are picked up without reusing stale observations or trees.
+Power readings are grey and read-only: click **On** to switch the linked appliance,
+and **Sample / advance both houses** updates watts from its predefined consumption
+profile with reproducible simulated noise. Off gives 0 W when the meter is observed;
+click **Observed** to separately simulate a missing meter. Temperature readings
+are also grey and read-only. Their **On** switch controls the linked electrical
+appliance, shared with any meter on that appliance. Degrees Celsius evolve
+gradually with nearby appliance heat, including residual heat after switching
+off. Unlinked temperature sensors have no appliance switch. **Observed** hides
+the reading without stopping its thermal evolution. Resetting the probe restarts
+temperatures at their initial ambient values. These synthetic readings use the
+simulator's local heat model, without real CSV replay or hardware access.
+Heating and cooling advance only with elapsed simulated time; repeated refreshes
+at the same instant add no heat. Normal and larger time steps use the same
+thermal response, including fractional steps.
+The routine generator uses the same thermal dynamics in new source data;
+regenerate the source examples and model to learn from these temperatures.
+Other sensor values
+remain editable with a double-click; Enter or a click elsewhere confirms,
+Escape cancels, and an empty cell means a missing reading. Changing the model
+preserves compatible switches, sensor readings and expected labels for unchanged
+houses; time, profiles, history and scores restart for the new model.
+**Start time (HH:MM)** to set the simulated clock for both houses. After changing
+it, **Reset probe** or reload the comparison to begin a new history. The displayed
+clock, exported observations and model inputs share that time. Explicit time
+restrictions appear as **Outside allowed time** in the activity decisions.
+Use **Sample / advance both houses** to compare each activity's RF/Gradient
+Boosting score, decision and uncertainty. Both houses use the frozen model inputs
+and independent simulated-time histories. Optional true labels produce per-house,
+per-activity precision, recall, F1 and coverage for this probe. **Save probe…**
+saves observations, labels, model fingerprint, input values, profile definitions,
+appliance switches, thermal baselines, sensor availability, simulation seed and scores.
+All edited probes are **synthetic**, even when based on a physical recording;
+they are not independent held-out estimates of transfer performance. Human labels
+alone do not establish real sensor acquisition. See the
+[two-house probe and tree export guide](docs/har_comparison_it.md).
+
+In the model naming dialog, optionally check **Export all tree images**. This also
+works when training from the daily routine generator. A folder alongside the model
+JSON contains an index and `trees/<algorithm>/<activity>/tree_001.png` through
+`tree_128.png` for each activity and algorithm. Each tree also has a complete
+scalable SVG in its activity's `svg/` subfolder. The current pair produces 256 PNGs
+per activity; export runs in the background and can take time. Export failure
+preserves the saved model and evaluation report.
 
 New models use independent binary activity classifiers (one per label and algorithm).
 Each tree can compare all input features when selecting its splits, so a strong

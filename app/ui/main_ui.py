@@ -468,7 +468,6 @@ def build_home_ui(ctx: AppContext):
     # File menu
     file_menu = Menu(menu_bar, tearoff=0)
     ctx.file_menu = file_menu
-    menu_bar.add_cascade(label="File", menu=file_menu)
     # Like Save below, let the macOS menu dismiss before opening a modal dialog.
     file_menu.add_command(label="New", command=lambda: ctx.window.after_idle(lambda: delete_scenario(ctx, ctx.canvas)))
     file_menu.add_command(label="Open file", command=lambda: open_scenario(ctx, ctx.canvas))
@@ -484,7 +483,6 @@ def build_home_ui(ctx: AppContext):
 
     # Scenario menu
     scenario_menu = Menu(menu_bar, tearoff=0)
-    menu_bar.add_cascade(label="Scenario", menu=scenario_menu)
     ctx.scenario_menu = scenario_menu
 
     scenario_menu.add_command(label="Add points", command=lambda: _menu_add_point(ctx))
@@ -494,19 +492,42 @@ def build_home_ui(ctx: AppContext):
     scenario_menu.add_command(label="Add sensors", command=lambda: _menu_add_sensor(ctx))
     scenario_menu.add_separator()
     scenario_menu.add_command(label="Recognize rooms", command=lambda: open_rooms_ui(ctx))
+
+    # Training workflows: semantic HAR and LLM-assisted routine generation.
+    training_menu = Menu(menu_bar, tearoff=0)
+    ctx.training_menu = training_menu
+
     def learned_recognition():
         from app.ui.learned_har import open_learned_har
 
         open_learned_har(ctx)
 
-    scenario_menu.add_command(
+    training_menu.add_command(
         label="Learned activity recognition…",
         command=lambda: ctx.window.after_idle(learned_recognition),
+    )
+    def routine_generator():
+        from app.ui.routine_generator import open_routine_generator
+
+        open_routine_generator(ctx)
+
+    training_menu.add_command(
+        label="Generate daily routine…",
+        command=lambda: ctx.window.after_idle(routine_generator),
+    )
+
+    def compare_houses():
+        from app.ui.har_comparison import open_house_comparison
+
+        open_house_comparison(ctx)
+
+    training_menu.add_command(
+        label="Compare houses…",
+        command=lambda: ctx.window.after_idle(compare_houses),
     )
 
     # Settings menu (personal preferences, independent from scenario files)
     settings_menu = Menu(menu_bar, tearoff=0)
-    menu_bar.add_cascade(label="Settings", menu=settings_menu)
 
     def save_setting(key, value):
         ctx.preferences[key] = value
@@ -805,7 +826,6 @@ def build_home_ui(ctx: AppContext):
     # Simulation menu
     sim_menu = Menu(menu_bar, tearoff=0)
     ctx.simulation_menu = sim_menu
-    menu_bar.add_cascade(label="Simulation", menu=sim_menu)
     sim_menu.add_command(label="Automatic", command=lambda: launch_automatic_interface(ctx))
     sim_menu.add_command(
         label="Manual",
@@ -827,6 +847,11 @@ def build_home_ui(ctx: AppContext):
     sim_menu.add_command(label="Bind by IP", command=lambda: open_bind_ip_ui(ctx.window, _sensor_store(ctx)))
     sim_menu.add_command(label="Bind by GPIO", command=lambda: open_bind_gpio_sensors_ui(ctx.window, _sensor_store(ctx)))
 
+    for label, menu in (("File", file_menu), ("Settings", settings_menu),
+                        ("Simulation", sim_menu), ("Scenario", scenario_menu),
+                        ("Training", training_menu)):
+        menu_bar.add_cascade(label=label, menu=menu)
+
     ctx._theme_menus = [
         menu_bar,
         file_menu,
@@ -837,6 +862,7 @@ def build_home_ui(ctx: AppContext):
         starting_home_menu,
         confirmations_menu,
         sim_menu,
+        training_menu,
     ]
     apply_light_style()
 

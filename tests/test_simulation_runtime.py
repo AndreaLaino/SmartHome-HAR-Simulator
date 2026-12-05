@@ -578,7 +578,7 @@ class SimulationTickTests(unittest.TestCase):
 
     def test_tick_uses_elapsed_delta_and_override_resets_the_delta_baseline(self):
         self.tick(sources(), schedule_next=False)
-        self.assertEqual(self.state.runtime()["delta_seconds"], 1)
+        self.assertEqual(self.state.runtime()["delta_seconds"], 0)
         self.timer.elapsed_time = timedelta(seconds=4.5)
         self.tick(sources(), schedule_next=False)
         self.assertEqual(self.state.runtime()["delta_seconds"], 4.5)
@@ -588,6 +588,77 @@ class SimulationTickTests(unittest.TestCase):
         self.timer.elapsed_time = timedelta(seconds=23)
         self.tick(sources(), schedule_next=False)
         self.assertEqual(self.state.runtime()["delta_seconds"], 3)
+
+    def test_same_instant_updates_do_not_heat_and_resume_uses_only_elapsed_time(self):
+        thermometer = make_sensor("temperature", "Temperature", state=20)
+        oven = make_device()
+        runtime = sources(sensors=[thermometer], devices=[oven])
+        for _ in range(4):
+            self.tick(runtime, schedule_next=False, fast=True)
+            self.assertEqual(thermometer.state, 20)
+            self.assertEqual(self.state.runtime()["delta_seconds"], 0)
+        self.timer.elapsed_time = timedelta(seconds=10)
+        self.tick(runtime, schedule_next=False, fast=True)
+        heated = thermometer.state
+        self.assertGreater(heated, 20)
+        before_heat = sensor_module.TEMP_DEVICE_HEAT[thermometer.name]
+        before_offset = sensor_module.TEMP_DEVICE_OFFSET[thermometer.name]
+        self.timer.is_running = False
+        oven.state = 0
+        for _ in range(4):
+            self.tick(runtime, schedule_next=False, fast=True, force=True)
+            self.assertEqual(thermometer.state, heated)
+        self.timer.is_running = True
+        self.tick(runtime, schedule_next=False, fast=True)
+        self.assertEqual(sensor_module.TEMP_SIM_MIN[thermometer.name], 10)
+        self.assertEqual(sensor_module.TEMP_DEVICE_HEAT[thermometer.name], before_heat)
+        self.assertEqual(sensor_module.TEMP_DEVICE_OFFSET[thermometer.name], before_offset)
+        self.timer.elapsed_time += timedelta(seconds=5)
+        self.tick(runtime, schedule_next=False, fast=True)
+        self.assertEqual(self.state.runtime()["delta_seconds"], 5)
+        self.assertEqual(sensor_module.TEMP_SIM_MIN[thermometer.name], 15)
+
+    def test_delayed_first_temperature_update_accounts_for_time_since_simulation_start(self):
+        from har.temperature import ThermalSimulation
+
+        thermometer = make_sensor("temperature", "Temperature", state=20)
+        oven = make_device()
+        expected = ThermalSimulation([thermometer], [oven]).advance(600)[thermometer.name]
+        self.timer.elapsed_time = timedelta(seconds=10)
+        self.tick(sources(sensors=[thermometer], devices=[oven]), schedule_next=False, fast=True)
+        self.assertEqual(self.state.runtime()["delta_seconds"], 10)
+        self.assertEqual(sensor_module.TEMP_SIM_MIN[thermometer.name], 10)
+        self.assertEqual(thermometer.state, expected)
+
+    def test_manual_normal_fast_and_virtual_steps_share_the_same_temperature_curve(self):
+        from har.temperature import ThermalSimulation
+
+        oven = make_device()
+        baseline = make_sensor("temperature", "Temperature", state=20)
+        reference = ThermalSimulation([baseline], [oven])
+        elapsed = 0
+        expected = []
+        for on, minutes in ((1, 10), (1, 20), (0, 30), (0, 120)):
+            oven.state = on
+            elapsed += minutes
+            expected.append(reference.advance(elapsed * 60)[baseline.name])
+        for step in (.25, 1, 5):
+            with self.subTest(step=step):
+                sensor_module.reset_temperature_runtime_state()
+                self.state = HouseState()
+                self.timer.elapsed_time = timedelta()
+                thermometer = make_sensor("temperature", "Temperature", state=20)
+                oven = make_device()
+                runtime = sources(sensors=[thermometer], devices=[oven])
+                self.tick(runtime, schedule_next=False, fast=True)
+                actual = []
+                for on, minutes in ((1, 10), (1, 20), (0, 30), (0, 120)):
+                    oven.state = on
+                    for _ in range(round(minutes / step)):
+                        self.timer.elapsed_time += timedelta(seconds=step)
+                        self.tick(runtime, schedule_next=False, fast=True)
+                    actual.append(thermometer.state)
+                self.assertEqual(actual, expected)
 
     def test_poll_chain_has_only_one_pending_callback_after_repeated_start(self):
         runtime = sources(sensors=[make_sensor("pir", "PIR")])
@@ -764,7 +835,8 @@ class ManualInteractionTests(unittest.TestCase):
         self.click(10, 10, runtime)
         self.click(20, 10, runtime)
         self.assertEqual(weight.state, 0)
-        self.assertEqual(self.state.sensor_states()["seat"]["state"], [1, 0])
+        self.assertEqual(self.state.sensor_states()["seat"]["state"], [weight.max_val, weight.min_val])
+        self.assertEqual(self.state.sensor_states()["seat"]["type"], "Weight")
 
     def test_clicking_device_requires_a_visible_motion_or_temperature_sensor(self):
         for sensor_type in ("PIR", "Temperature"):

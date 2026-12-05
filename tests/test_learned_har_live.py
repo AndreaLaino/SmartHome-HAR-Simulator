@@ -14,7 +14,7 @@ from app.context import AppContext
 from app.controllers import simulation
 from har import storage
 from house_state import HouseState
-from models import Device, Sensor
+from models import Device, Fixture, Sensor
 from timer import TimerApp
 
 
@@ -75,6 +75,83 @@ class LearnedActivityFlowTests(unittest.TestCase):
         self.assertEqual(channels["device/Device_Cooking/on_fraction"], 0)
         self.assertEqual((self.oven.state, self.oven.current_consumption), (1, 1750))
 
+    def test_recording_clears_explicit_missing_presence_and_load_without_mutating_live_objects(self):
+        from har.catalogue import default_catalogue
+        from har.features import primitive_names, primitives
+        from har.runtime import capture_frame
+
+        catalogue = default_catalogue()
+        bed = Fixture("bed", 10, 0, "Bed", state=1)
+        load = Sensor("bed-load", 10, 0, "Weight", 0, 100, 1, 80, associated_device="bed")
+        pir = Sensor("motion", 0, 0, "PIR", 0, 1, 1, 1, direction=0)
+        self.sources.update(devices=[bed], sensors=[load, pir])
+        frame = capture_frame({"bed-load": {"state": []}, "motion": {"state": [None]}},
+                              self.sources, 0, catalogue)
+        self.assertIsNone(frame["devices"][0]["state"])
+        self.assertTrue(all(sensor["state"] is None for sensor in frame["sensors"]))
+        values = dict(zip(primitive_names(catalogue), primitives(frame, catalogue)))
+        self.assertEqual(values["sensor/Sensor_Weight/observed"], 0)
+        self.assertEqual(values["sensor/Sensor_Presence/observed"], 0)
+        self.assertEqual(values["device/Device_Bed/on_fraction"], 0)
+        self.assertEqual((bed.state, load.state, pir.state), (1, 80, 1))
+
+    def test_recording_fixture_occupancy_uses_observed_loads_including_zero_and_multiple_meters(self):
+        from har.catalogue import default_catalogue
+        from har.runtime import capture_frame
+
+        bed = Fixture("bed", 10, 0, "Bed", state=1)
+        first = Sensor("first", 10, 0, "Weight", 10, 100, 1, 80, associated_device="bed")
+        second = Sensor("second", 10, 0, "Weight", 0, 100, 1, 80, associated_device="bed")
+        self.sources.update(devices=[bed], sensors=[first, second])
+        cases = (([], [], None), ([10], [0], 0), ([10], [80], 1), ([], [0], 0), ([80], [], 1))
+        for a, b, expected in cases:
+            with self.subTest(first=a, second=b):
+                frame = capture_frame({"first": {"state": a}, "second": {"state": b}},
+                                      self.sources, 0, default_catalogue())
+                self.assertEqual(frame["devices"][0]["state"], expected)
+        self.assertEqual((bed.state, first.state, second.state), (1, 80, 80))
+
+    def test_manual_weight_interaction_preserves_configured_scale_in_samples_logs_and_har(self):
+        from har.catalogue import default_catalogue
+        from har.runtime import capture_frame
+
+        bed = Fixture("bed", 10, 0, "Bed")
+        load = Sensor("load", 10, 0, "Weight", 10.25, 100.75, 1, 10.25, associated_device="bed")
+        runtime = {**self.sources, "devices": [bed], "sensors": [load]}
+        state = self.house.sensor_states()
+        with patch("sim.log_sensor_event") as log:
+            sim._handle_weight_interaction(self.house, [load], state, "12:00", (10, 0), [bed])
+            self.assertEqual((load.state, bed.state), (100.75, 1))
+            self.assertEqual(state["load"]["state"][-1], 100.75)
+            self.assertEqual(log.call_args.args[6], 100.75)
+            sim._sample_binary_sensors(self.house, [load], state, "12:01", fast=False)
+            self.assertEqual(state["load"]["state"][-1], 100.75)
+            self.assertEqual(log.call_args.args[6], 100.75)
+            frame = capture_frame(state, runtime, 60, default_catalogue())
+            self.assertEqual(frame["sensor_states"]["load"]["state"], [100.75])
+            self.assertEqual(frame["devices"][0]["state"], 1)
+            sim._handle_weight_interaction(self.house, [load], state, "12:02", (100, 100), [bed])
+            self.assertEqual((load.state, bed.state), (10.25, 0))
+            self.assertEqual(state["load"]["state"][-1], 10.25)
+            self.assertEqual(log.call_args.args[6], 10.25)
+            frame = capture_frame(state, runtime, 120, default_catalogue())
+            self.assertEqual(frame["devices"][0]["state"], 0)
+
+    def test_nonpresence_sensors_with_a_direction_cannot_be_updated_or_logged_as_pir(self):
+        weight = Sensor("weight", 0, 0, "Weight", 0, 100, 1, 70, direction=0)
+        temperature = Sensor("temperature", 0, 0, "Temperature", 0, 100, 1, 24, direction=0)
+        pir = Sensor("pir", 100, 0, "PIR", 0, 1, 1, 0, direction=180)
+        state = self.house.sensor_states()
+        simulation = {"active_pir_sensors": [weight]}
+        with patch("sim.log_sensor_event") as log:
+            selected = sim._handle_pir_interaction(self.house, simulation, [weight, temperature, pir],
+                                                   [], [], state, "12:00", (20, 0))
+        self.assertIs(selected, pir)
+        self.assertEqual((weight.state, temperature.state), (70, 24))
+        self.assertEqual(set(state), {"pir"})
+        self.assertEqual(log.call_args.args[3], "PIR")
+        self.assertEqual(simulation["active_pir_sensors"], [pir])
+
     def test_callers_without_house_configuration_still_use_learned_recognition(self):
         self.sources.pop("har_config")
         self.sources["sensors"] = [Sensor("kitchen", 0, 0, "PIR", 0, 1, 1, 1, direction=0)]
@@ -92,7 +169,7 @@ class LearnedActivityFlowTests(unittest.TestCase):
             self.process()
             recognizer.assert_called_once_with(
                 self.house.sensor_states(), self.sources, self.house.activity_state(),
-                180, house_state=self.house,
+                180, house_state=self.house, clock_seconds=12 * 3600 + 3 * 60,
             )
             self.assertEqual(self.house.activity_log_state()["active_activities"], {"cooking": "12:03"})
             self.assertIn("84% (uncalibrated)", self.label.config.call_args.kwargs["text"])

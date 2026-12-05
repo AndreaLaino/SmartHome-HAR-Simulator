@@ -10,11 +10,18 @@ import math
 from collections import defaultdict
 
 from har.catalogue import categories_for, category_name
+from har.pir_context import room_index, validate_context
 from models import is_fixture
+from har.temporal import CLOCK_FEATURES, DAY_SECONDS, TIME_SCHEMA_VERSION, clock_features
 
 
 ROOMS = ("unknown", "kitchen", "livingroom", "bedroom", "bathroom", "office", "hallway", "diningroom", "laundry", "other")
 FEATURE_SCHEMA_VERSION = 2
+SIMULATOR_USE_SCHEMA_VERSION = 4
+PRESENCE_SCHEMA_VERSION = 5
+PRESENCE_AT_SCHEMA_VERSION = 6
+CYCLE_POWER_SCHEMA_VERSION = 7
+METERED_USE_POLICY = "meter-and-pir-v1"
 
 
 def number(value, default=0.0):
@@ -46,7 +53,9 @@ def _room_at(obj, rooms):
 
 
 def primitive_names(catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
-    if type(schema_version) is not int or schema_version not in (1, FEATURE_SCHEMA_VERSION):
+    supported = (1, FEATURE_SCHEMA_VERSION, TIME_SCHEMA_VERSION, SIMULATOR_USE_SCHEMA_VERSION,
+                 PRESENCE_SCHEMA_VERSION, PRESENCE_AT_SCHEMA_VERSION, CYCLE_POWER_SCHEMA_VERSION)
+    if type(schema_version) is not int or schema_version not in supported:
         raise ValueError("Unsupported HAR feature schema version.")
     names = []
     for category in sorted(catalogue["device_categories"]):
@@ -59,6 +68,27 @@ def primitive_names(catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
         names.extend(("pir_context/recorded", "pir_context/geometry_observed"))
         for category in sorted(catalogue["device_categories"]):
             names.extend(f"pir_context/{category}/{key}" for key in ("available", "observed", "normalized"))
+    if schema_version >= SIMULATOR_USE_SCHEMA_VERSION:
+        for category in sorted(catalogue["device_categories"]):
+            names.extend(f"simulator_use/{category}/{key}" for key in ("observed", "active"))
+    if schema_version >= PRESENCE_SCHEMA_VERSION:
+        for category in sorted(catalogue["device_categories"]):
+            for measurement in ("metered_power", "metered_presence"):
+                names.extend(f"{measurement}/{category}/{key}" for key in ("observed", "active"))
+    if schema_version >= PRESENCE_AT_SCHEMA_VERSION:
+        for place in catalogue.get("presence_location_types", []):
+            names.extend(f"location_presence/{place}/{key}" for key in ("observed", "active"))
+        for category, places in sorted(catalogue.get("presence_locations", {}).items()):
+            for place in places:
+                names.extend(f"metered_presence_at/{category}/{place}/{key}" for key in ("observed", "active"))
+    if schema_version >= CYCLE_POWER_SCHEMA_VERSION:
+        types = catalogue.get("cycle_power_types", [])
+        if (not isinstance(types, list) or not types
+                or any(not isinstance(kind, str) or not kind or kind != kind.strip().casefold() for kind in types)
+                or types != sorted(set(types))):
+            raise ValueError("Invalid metered cycle device types.")
+        for kind in types:
+            names.extend(f"cycle_power/{kind}/{key}" for key in ("observed", "active"))
     return names
 
 
@@ -79,10 +109,36 @@ def _known_categories(obj, kind, catalogue):
     return categories_for(obj, kind, catalogue)
 
 
+def _metered_use(power, name, presence_coverage):
+    if power is None or power == 0:
+        return power  # Preserve an explicit zero and missing wattage.
+    if not presence_coverage or any(names is not None and name in names for names in presence_coverage):
+        return 1
+    return None if None in presence_coverage else 0
+
+
+def _presence_use(power, name, pir_readings):
+    """Use a covering PIR when installed, otherwise check for presence elsewhere."""
+    if power is None or power == 0:
+        return power
+    covering = [active for objects, active in pir_readings if objects is not None and name in objects]
+    if True in covering:
+        return 1
+    if covering and None not in covering:
+        return 0
+    if any(objects is None or active is None for objects, active in pir_readings):
+        return None
+    return int(not any(active for _, active in pir_readings))
+
+
 def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
     """Aggregate current readings by category, with a frozen source schema."""
     pools = defaultdict(list)
     device_power = defaultdict(list)
+    fixture_loads = defaultdict(list)
+    pir_states = {}
+    use_feature = schema_version >= SIMULATOR_USE_SCHEMA_VERSION
+    presence_feature = schema_version >= PRESENCE_SCHEMA_VERSION
     observations = frame.get("sensor_states", {})
     rooms = frame.get("rooms", [])
     for sensor in frame.get("sensors", []):
@@ -96,13 +152,19 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
             reading = "consumption" if measurement == "power" else "state"
             value = latest(data, reading)
             # An explicit missing meter sample overrides any cached sensor value.
-            if value is None and (measurement != "power" or sensor["name"] not in observations):
+            if value is None and ((measurement != "power" and reading not in data)
+                                  or sensor["name"] not in observations):
                 value = number(sensor.get(reading), None)
+            if measurement == "weight" and sensor.get("associated_device"):
+                fixture_loads[sensor["associated_device"]].append(
+                    None if value is None else float(value > number(sensor.get("min_val"))))
             key = f"sensor/{category}"
             pools[f"{key}/available"].append(1.0)
             pools[f"{key}/observed"].append(float(value is not None))
             room_key = f"room/{_room_at(sensor, rooms)}/{category}"
             pools[f"{room_key}/observed"].append(float(value is not None))
+            if use_feature and measurement == "presence" and sensor["type"].upper() == "PIR":
+                pir_states[sensor["name"]] = None if value is None else _normalized(value, sensor) > 0
             if value is None:
                 continue
             pools[f"{key}/value"].append(value)
@@ -111,6 +173,31 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
             pools[f"{room_key}/normalized"].append(normalized)
             if measurement == "power" and sensor.get("associated_device"):
                 device_power[sensor["associated_device"]].append(max(0.0, value))
+
+    context = validate_context(frame, catalogue, allow_extra_categories=True) if schema_version >= 2 else None
+    covered_objects = (context or {}).get("covered_objects", {})
+    presence_coverage = [covered_objects.get(name) for name, active in pir_states.items() if active]
+    pir_readings = [(covered_objects.get(name), active) for name, active in pir_states.items()]
+    measured = {}
+    fixtures_by_room = defaultdict(list)
+    fixture_readings = {}
+    locations = catalogue.get("presence_locations", {}) if schema_version >= PRESENCE_AT_SCHEMA_VERSION else {}
+    cycle_types = set(catalogue.get("cycle_power_types", [])) if schema_version >= CYCLE_POWER_SCHEMA_VERSION else set()
+    if schema_version >= PRESENCE_AT_SCHEMA_VERSION:
+        for fixture in frame.get("devices", []):
+            if not is_fixture(fixture):
+                continue
+            name, place = fixture["name"], fixture["type"].casefold()
+            room = room_index(rooms, fixture.get("x"), fixture.get("y"))
+            fixtures_by_room[room, place].append(name)
+            if name in fixture_loads:
+                fixture_readings[name] = max((value for value in fixture_loads[name] if value is not None), default=None)
+            elif any(objects is not None and name in objects for objects, _ in pir_readings):
+                fixture_readings[name] = _presence_use(1, name, pir_readings)
+            value = fixture_readings.get(name)
+            if value is not None:
+                key = f"location_presence/{place}"
+                measured[key] = max(value, measured.get(key, 0))
     for device in frame.get("devices", []):
         meter_values = device_power.get(device["name"])
         # Multiple whole-appliance meters observe the same load. Keep the
@@ -119,10 +206,24 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
         passive = is_fixture(device)
         if passive:
             power = None
+        if power is not None and cycle_types:
+            kind = device["type"].strip().casefold()
+            if kind in cycle_types:
+                key = f"cycle_power/{kind}"
+                measured[key] = max(int(power > 0), measured.get(key, 0))
         # Electrical state is measured load, never the simulator's actuator state.
         # Passive-object occupancy continues to follow its associated load sensor.
-        state = (number(device.get("state")) > 0) if passive else (power > 0 if power is not None else None)
+        occupancy = number(device.get("state"), None) if passive and not use_feature else None
+        if passive and device["name"] in fixture_loads:
+            loads = [value for value in fixture_loads[device["name"]] if value is not None]
+            occupancy = max(loads) if loads else None
+        state = (occupancy > 0 if occupancy is not None else None) if passive else (power > 0 if power is not None else None)
         rated = max(number(device.get("power")), number(device.get("max_consumption")))
+        metered_use = _metered_use(power, device["name"], presence_coverage) if use_feature else None
+        measurements = {"simulator_use": metered_use}
+        if presence_feature:
+            measurements["metered_power"] = None if power is None else int(power > 0)
+            measurements["metered_presence"] = _presence_use(power, device["name"], pir_readings)
         for category in _known_categories(device, "device", catalogue):
             if category not in catalogue["device_categories"]:
                 continue
@@ -134,10 +235,22 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
             if power is not None:
                 pools[f"{key}/power_w"].append(max(0.0, power))
                 pools[f"{key}/power_fraction"].append(max(0.0, power) / rated if rated > 0 else 0.0)
+            for measurement, active in measurements.items():
+                if active is not None:
+                    key = f"{measurement}/{category}"
+                    measured[key] = max(active, measured.get(key, 0))
+            if category in locations and power is not None:
+                room = room_index(rooms, device.get("x"), device.get("y"))
+                for place in locations[category]:
+                    candidates = fixtures_by_room[room, place]
+                    observations_at_place = [fixture_readings[name] if name in fixture_readings
+                                             else _presence_use(1, name, pir_readings) for name in candidates]
+                    active = 0 if power == 0 else max((value for value in observations_at_place if value is not None),
+                                                       default=None)
+                    if active is not None:
+                        key = f"metered_presence_at/{category}/{place}"
+                        measured[key] = max(active, measured.get(key, 0))
     if schema_version >= 2:
-        from har.pir_context import validate_context
-
-        context = validate_context(frame, catalogue, allow_extra_categories=True)
         pools["pir_context/recorded"].append(float(context is not None))
         if context is not None:
             for sensor in frame.get("sensors", []):
@@ -161,6 +274,9 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
                     pools[f"{key}/observed"].append(float(value is not None))
                     if value is not None:
                         pools[f"{key}/normalized"].append(_normalized(value, sensor))
+    for measurement, active in measured.items():
+        pools[f"{measurement}/observed"].append(1.0)
+        pools[f"{measurement}/active"].append(float(active))
     return [sum(pools[name]) / len(pools[name]) if pools[name] else 0.0
             for name in primitive_names(catalogue, schema_version=schema_version)]
 
@@ -175,21 +291,40 @@ class FeatureEncoder:
             raise ValueError("The observation window must be positive simulated seconds.")
         self.schema_version = schema_version
         self.names = primitive_names(catalogue, schema_version=schema_version)
+        self._cycle_observed = {index: self.names.index(name.removesuffix("/active") + "/observed")
+                                for index, name in enumerate(self.names)
+                                if name.startswith("cycle_power/") and name.endswith("/active")}
         self.feature_names = [f"{name}/{stat}" for name in self.names
                               for stat in ("latest", "mean", "changes", "age_since_change")]
         self.feature_names.append("observed_window_seconds")
+        if schema_version >= TIME_SCHEMA_VERSION:
+            self.feature_names.extend(CLOCK_FEATURES)
         self.history = []
         self.last_change = []
+        self._changes_before_latest = []
 
     def update(self, frame):
+        clock = clock_features(frame) if self.schema_version >= TIME_SCHEMA_VERSION else None
         now = number(frame.get("time_seconds"), -1)
         if now < 0 or (self.history and now < self.history[-1][0]):
             raise ValueError("Observation timestamps must be finite, nonnegative and ordered.")
         values = primitives(frame, self.catalogue, schema_version=self.schema_version)
-        if not self.history:
+        repeated = bool(self.history) and now == self.history[-1][0]
+        if repeated:
+            self.last_change = list(self._changes_before_latest)
+            previous = self.history[-2][1] if len(self.history) > 1 else None
+        else:
+            self._changes_before_latest = list(self.last_change)
+            previous = self.history[-1][1] if self.history else None
+        # A missing meter reading cannot reset the last measured power transition.
+        missing_cycles = {active for active, observed in self._cycle_observed.items() if not values[observed]}
+        if previous is not None:
+            for active in missing_cycles:
+                values[active] = previous[active]
+        if previous is None:
             self.last_change = [now] * len(values)
         else:
-            for index, (before, after) in enumerate(zip(self.history[-1][1], values)):
+            for index, (before, after) in enumerate(zip(previous, values)):
                 if abs(before - after) > 1e-9:
                     self.last_change[index] = now
         # Repeated callbacks at one instant replace, rather than lengthen, history.
@@ -211,16 +346,39 @@ class FeatureEncoder:
                     changes[column] += 1
         vector = []
         for column, value in enumerate(values):
-            vector.extend((value, means[column] / elapsed if elapsed else value, changes[column],
-                           min(self.window_seconds, now - self.last_change[column])))
+            age_limit = DAY_SECONDS if column in self._cycle_observed else self.window_seconds
+            vector.extend((0.0 if column in missing_cycles else value,
+                           means[column] / elapsed if elapsed else value, changes[column],
+                           min(age_limit, now - self.last_change[column])))
         vector.append(elapsed)
+        if clock is not None:
+            vector.extend(clock)
         return vector
 
 
 def encode_session(session, catalogue, window_seconds, *, schema_version=FEATURE_SCHEMA_VERSION):
     encoder = FeatureEncoder(catalogue, window_seconds, schema_version=schema_version)
+    generator = session.get("generator")
+    batch = generator.get("source_batch") if isinstance(generator, dict) else None
+    resets = set()
+    if isinstance(batch, dict) and batch.get("version") in (2, 3, 4):
+        # Supplementary source experiments start with a fresh scene, just like
+        # Manual after Reset. Keep their source group together for splitting,
+        # while preventing one experiment's past from entering the next one.
+        episodes = batch.get("supplementary_episodes", [])
+        if not isinstance(episodes, list) or any(not isinstance(episode, dict) for episode in episodes):
+            raise ValueError("Invalid source experiment metadata.")
+        for episode in episodes:
+            stamp = episode.get("control_start_seconds")
+            if isinstance(stamp, bool) or not isinstance(stamp, (int, float)) or not math.isfinite(stamp) or stamp < 0:
+                raise ValueError("Invalid source experiment reset timestamp.")
+            resets.add(stamp)
+        if not resets <= {frame["time_seconds"] for frame in session.get("frames", [])}:
+            raise ValueError("A source experiment reset does not match an observation.")
     rows = []
     for frame in session.get("frames", []):
+        if frame["time_seconds"] in resets:
+            encoder = FeatureEncoder(catalogue, window_seconds, schema_version=schema_version)
         vector = encoder.update(frame)
         if frame.get("labels") is not None:
             rows.append((vector, list(frame["labels"])))

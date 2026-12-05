@@ -38,6 +38,7 @@ def process_activities(
         return
 
     from har.runtime import process_frame
+    from har.temporal import clock_seconds
 
     state = _activity_state(house_state)
     log_state = _activity_log_state(house_state)
@@ -49,6 +50,7 @@ def process_activities(
             state,
             timer_app_instance.elapsed_time.total_seconds() * 60,
             house_state=house_state,
+            clock_seconds=clock_seconds(now),
         )
     except (OSError, ValueError) as error:
         logger.warning("Learned activity recognition unavailable: %s", error)
@@ -110,6 +112,12 @@ def _learned_activity_text(result):
         uncertain = result.get("uncertain_activities", [])
         if uncertain:
             text += "\nUncertain: " + ", ".join(f"{name} ({confidences[name]:.0%})" for name in uncertain)
+        if result.get("time_context"):
+            text += "\nUses sensors and routine time."
+            if result.get("clock_missing"):
+                text += " Simulated clock unavailable."
+            if result.get("time_excluded_activities"):
+                text += "\nOutside allowed time: " + ", ".join(result["time_excluded_activities"])
         return text + "\nConfidence is uncalibrated."
     if status == "ready" and not result.get("abstained"):
         activities = ", ".join(sorted(result.get("activities", []))) or "None"
