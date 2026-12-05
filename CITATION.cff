@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as below."
+title: "SmartHome HAR Simulator"
+type: software
+license: MIT
+repository-code: "https://github.com/AndreaLaino/SmartHome-HAR-Simulator"
+authors:
+  - family-names: Laino
+    given-names: Andrea
+    affiliation: "Department of Electrical and Electronic Engineering (DIEE), University of Cagliari"
+  - family-names: Marcello
+    given-names: Francesca
+    affiliation: "Department of Electrical and Electronic Engineering (DIEE), University of Cagliari"
