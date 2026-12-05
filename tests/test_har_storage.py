@@ -138,7 +138,8 @@ class CategoryStorageTests(unittest.TestCase):
         self.assertEqual(rows["relaxing"], {"Activity": "relaxing", "Routine objects": "", "Routine sensors": "",
                                            "sm1": "independent", "sm2": "on",
                                            "pir1": "independent", "pir_tv": "on", "Notes": ""})
-        self.assertEqual(rows["reading"]["sm2"], "")
+        self.assertEqual((rows["reading"]["sm2"], rows["reading"]["pir1"]), ("independent", "independent"))
+        self.assertIn("learns this activity from all sensors", rows["reading"]["Notes"])
         runtime["sensors"].pop()
         self.assertEqual(table()["relaxing"]["pir1"], "off")
 
@@ -149,7 +150,7 @@ class CategoryStorageTests(unittest.TestCase):
         from models import Fixture
 
         model = {"source_house_id": "routine-house", "catalogue": default_catalogue(),
-                 "labels": ["eating", "laundry"]}
+                 "labels": ["eating", "laundry"], "cycle_types_by_activity": {"laundry": ["washing_machine"]}}
         runtime = {"har_config": {"house_id": "routine-house", "house_label": "Routine house", "model_id": None},
                    "devices": [Fixture("dining-chair", 50, 50, "Chair"), Fixture("sofa", 60, 50, "Sofa"),
                                Device("washer", 100, 100, "Washing_Machine", 440, 0, 0, 440)],
@@ -170,7 +171,8 @@ class CategoryStorageTests(unittest.TestCase):
                          ("dining-chair", "chair-load"))
         self.assertEqual((rows["laundry"]["Routine objects"], rows["laundry"]["Routine sensors"]),
                          ("washer (cycle start)", "washer-meter"))
-        self.assertEqual(rows["laundry"]["washer-meter"], "")
+        self.assertEqual((rows["laundry"]["washer-meter"], rows["laundry"]["chair-load"]), ("on", "independent"))
+        self.assertEqual((rows["eating"]["chair-load"], rows["eating"]["washer-meter"]), ("independent", "independent"))
 
     def test_metadata_cache_reuses_unchanged_files_and_detects_replacements_and_removals(self):
         session = self.session()

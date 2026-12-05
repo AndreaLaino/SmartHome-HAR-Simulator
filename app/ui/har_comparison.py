@@ -145,7 +145,7 @@ class HouseComparisonPanel:
         box, self.totals = _table(totals_tab, (
             ("house", "House", 55), ("algorithm", "Algorithm", 140), ("n", "Labelled samples", 110),
             ("exact", "Exact-set accuracy", 125), ("micro", "Micro F1", 90), ("macro", "Macro F1", 90),
-            ("coverage", "All-decided coverage", 140)), height=4)
+            ("coverage", "Decision coverage", 140)), height=4)
         box.grid(row=0, column=0, sticky="nsew")
         box, self.metrics_tree = _table(metrics_tab, (
             ("house", "House", 50), ("algorithm", "Algorithm", 130), ("label", "Activity", 120),

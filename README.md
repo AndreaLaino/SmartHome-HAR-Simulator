@@ -374,7 +374,10 @@ does not suppress other confident activities. The status panel lists confident
 activities with their confidence and marks uncertain activities separately.
 Training time and model size can increase as more activities are learned.
 Evaluation reports include per-activity coverage (the fraction of observations
-with a confident decision); exact-set accuracy requires all labels to be confident.
+with a confident decision) and overall coverage (the fraction of all activity
+decisions that were confident). Exact-set accuracy compares each observation's
+confident decisions; an observation in which every activity is uncertain counts
+as incorrect.
 
 Separate activities can be reported simultaneously without creating a combined
 activity label. Recognition of unseen simultaneous activities still depends on

@@ -132,9 +132,17 @@ class IndependentActivityTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         self.assertTrue(result["abstained"])  # The complete activity set remains uncertain.
         report = evaluate_model(model, [self.sessions[-1]])
-        self.assertEqual(report["coverage"], 0)
+        # The uncertain eating label abstains alone; relaxing decisions are still scored.
+        self.assertEqual(report["coverage"], .5)
         self.assertEqual(report["per_activity_coverage"], {"eating": 0, "relaxing": 1})
         self.assertGreater(report["per_activity"]["relaxing"]["tp"], 0)
+        truths = [row["expected"] for row in report["predictions"]]
+        self.assertAlmostEqual(report["exact_match_accuracy"],
+                               sum("relaxing" in truth for truth in truths) / len(truths))
+
+    def test_observation_with_every_activity_uncertain_is_not_an_exact_match(self):
+        report = evaluate_model(self.constant_model(.51, .49), [self.sessions[-1]])
+        self.assertEqual(report["coverage"], 0)
         self.assertEqual(report["exact_match_accuracy"], 0)
 
     def test_fully_uncertain_and_confidently_inactive_states_remain_distinct(self):

@@ -53,6 +53,32 @@ class RoutineTests(unittest.TestCase):
     def setUp(self):
         self.catalogue = default_catalogue()
 
+    def test_switched_off_control_never_contradicts_another_activity_at_the_same_place(self):
+        runtime = {"devices": [Device("tv", 100, 0, "TV", 120, 0, 0, 120), Fixture("sofa", 60, 0, "Sofa")],
+                   "sensors": [Sensor("pir", 0, 0, "PIR", 0, 1, 1, 0, direction=0),
+                               Sensor("tv-meter", 100, 0, "Smart Meter", 0, 200, 1, 0, associated_device="tv"),
+                               Sensor("sofa-load", 60, 0, "Weight", 0, 100, 1, 0, associated_device="sofa")],
+                   "walls": [], "doors": [], "rooms": [],
+                   "har_config": {"house_id": "sofa-house", "house_label": "Sofa house", "model_id": None}}
+        watching = {"start": "20:00", "end": "21:00", "labels": ["watching_tv"], "mode": "use",
+                    "category": "Device_Entertainment", "device_type": "TV",
+                    "require_device_on": True, "require_presence": True, "presence_at": "Sofa"}
+        relaxing = {"start": "18:00", "end": "18:30", "labels": ["relaxing"], "mode": "use",
+                    "category": "Device_Seating", "device_type": "Sofa"}
+
+        def sofa_controls(periods):
+            value = {"schema_version": 1, "name": "Evening", "periods": periods}
+            session = next(generate_source_sessions(value, runtime, self.catalogue, sample_seconds=300,
+                                                    metered_use=True))
+            episodes = session["generator"]["source_batch"]["supplementary_episodes"]
+            return [episode for episode in episodes if episode["kind"] == "time-matched-idle"
+                    and episode["plan"]["periods"][0]["mode"] == "idle"]
+
+        # Alone, watching TV gets a negative example on the sofa with the TV switched off.
+        self.assertEqual(len(sofa_controls([watching])), 1)
+        # Relaxing on that sofa is the plan's truth there, so no unlabelled sofa control is added.
+        self.assertEqual(sofa_controls([relaxing, watching]), [])
+
     def test_device_use_only_requires_power_when_the_plan_declares_it(self):
         from har.presence_policy import activity_requirements
 
@@ -597,6 +623,29 @@ class GeminiRoutineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "idle cannot label"):
             validate_plan(invalid, default_catalogue())
         post.assert_called_once()
+
+    def test_generated_powered_use_without_presence_requires_the_person(self):
+        from har.presence_policy import activity_requirements
+
+        value = plan()
+        value["periods"] = value["periods"][:2]
+        value["periods"][0].update(require_device_on=True, require_presence=False, presence_sensor=None)
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(value)}]}}]}
+        with patch("har.routine_llm.requests.post", return_value=response) as post:
+            result = suggest_plan("Cook with the oven.", scene(), default_catalogue(), api_key="SECRET")
+        cooking = result["plan"]["periods"][0]
+        self.assertIs(cooking["require_presence"], True)
+        self.assertNotIn("presence_sensor", cooking)
+        self.assertIn("presence is required", " ".join(result["plan"]["assumptions"]))
+        # A running appliance alone can no longer be the activity's only evidence.
+        self.assertEqual(activity_requirements([result["plan"]], {"cooking"}), {"cooking": {"Device_Cooking": True}})
+        instructions = post.call_args.kwargs["json"]["systemInstruction"]["parts"][0]["text"]
+        self.assertNotIn("oven cooking that continues", instructions)
+        self.assertIn("start_cycle", instructions)
+        # Hand-written plans keep their explicit choice.
+        self.assertIs(validate_plan(value, default_catalogue())["periods"][0]["require_presence"], False)
 
     def test_unknown_null_and_unavailable_actions_are_omitted_and_leave_unlabelled_gaps(self):
         value = plan()

@@ -324,6 +324,16 @@ def _source_episodes(plan, rng, runtime, catalogue, *, metered_use=False, pir_po
     metered = metered_device_names(runtime)
     weighted = {sensor.associated_device for sensor in runtime.get("sensors", []) if sensor.type == "Weight"}
 
+    def other_activity_places(index):
+        """Objects where the plan places a different labelled activity."""
+        own = set(plan["periods"][index]["labels"] or ())
+        names = set()
+        for other, period in actions:
+            if other != index and period["mode"] == "use" and set(period["labels"] or ()) - own:
+                names.update(getattr(presence_place(period, obj, runtime), "name", None)
+                             for obj in _candidates(period, runtime, catalogue))
+        return names
+
     def place(period, start):
         duration = (clock_seconds(period["end"], end=True) - clock_seconds(period["start"])) // 60
         shifted = deepcopy(period)
@@ -355,9 +365,14 @@ def _source_episodes(plan, rng, runtime, catalogue, *, metered_use=False, pir_po
         if (pir_positions or "presence_at" in period) and measured and period["mode"] == "use" and len(powered) == len(candidates) and all(
                 "Device_FoodStorage" not in categories_for(obj, "device", catalogue) for obj in powered):
             # Same position as an attended use, with the appliance switched off.
-            obj = rng.choice(places)
-            idle["mode"] = "idle"
-            idle_position = [obj.x, obj.y]
+            # Skip places where the plan labels another activity, such as relaxing
+            # on the sofa: an unlabelled control there would contradict that truth.
+            busy = other_activity_places(index)
+            free = [obj for obj in places if obj.name not in busy]
+            if free:
+                obj = rng.choice(free)
+                idle["mode"] = "idle"
+                idle_position = [obj.x, obj.y]
         yield finish([idle], stop, "time-matched-idle", [index], idle_position)
         if period["mode"] != "use" or not powered:
             continue

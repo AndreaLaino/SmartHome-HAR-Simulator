@@ -7,6 +7,7 @@ labels, device names, or future observations enter a feature vector.
 from __future__ import annotations
 
 import math
+import re
 from collections import defaultdict
 
 from har.catalogue import categories_for, category_name
@@ -22,6 +23,11 @@ PRESENCE_SCHEMA_VERSION = 5
 PRESENCE_AT_SCHEMA_VERSION = 6
 CYCLE_POWER_SCHEMA_VERSION = 7
 METERED_USE_POLICY = "meter-and-pir-v1"
+
+
+def cycle_type_key(object_type):
+    """Spell one appliance type identically across houses, e.g. Washing_Machine and washing machine."""
+    return re.sub(r"[\s_-]+", "_", str(object_type).strip().casefold())
 
 
 def number(value, default=0.0):
@@ -182,7 +188,9 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
     fixtures_by_room = defaultdict(list)
     fixture_readings = {}
     locations = catalogue.get("presence_locations", {}) if schema_version >= PRESENCE_AT_SCHEMA_VERSION else {}
-    cycle_types = set(catalogue.get("cycle_power_types", [])) if schema_version >= CYCLE_POWER_SCHEMA_VERSION else set()
+    # Models saved before type normalization keep their stored channel names.
+    cycle_types = ({cycle_type_key(kind): kind for kind in catalogue.get("cycle_power_types", [])}
+                   if schema_version >= CYCLE_POWER_SCHEMA_VERSION else {})
     if schema_version >= PRESENCE_AT_SCHEMA_VERSION:
         for fixture in frame.get("devices", []):
             if not is_fixture(fixture):
@@ -207,8 +215,8 @@ def primitives(frame, catalogue, *, schema_version=FEATURE_SCHEMA_VERSION):
         if passive:
             power = None
         if power is not None and cycle_types:
-            kind = device["type"].strip().casefold()
-            if kind in cycle_types:
+            kind = cycle_types.get(cycle_type_key(device["type"]))
+            if kind is not None:
                 key = f"cycle_power/{kind}"
                 measured[key] = max(int(power > 0), measured.get(key, 0))
         # Electrical state is measured load, never the simulator's actuator state.

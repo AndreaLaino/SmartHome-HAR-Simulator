@@ -97,8 +97,8 @@ def response_schema(catalogue):
                                   "description": "True when measured power of the selected appliance is required to "
                                                  "recognize this use activity, false when it is optional, null when inapplicable."},
             "require_presence": {"type": ["boolean", "null"],
-                                 "description": "When require_device_on=true, true if presence is also required, false if "
-                                                "measured operation is sufficient. Null otherwise."},
+                                 "description": "True when require_device_on=true: the person is present during use. "
+                                                "Null otherwise. Unattended operation uses start_cycle."},
             "presence_at": {"type": ["string", "null"],
                             "description": "Fixture type where the person is during powered use, such as Sofa for TV viewing. "
                                            "Null for activity at the appliance or without a presence requirement."},
@@ -193,6 +193,17 @@ def _bind_pir_references(plan, references):
         if "require_device_on" not in period and period.get("require_presence") is not None:
             raise PresencePlanError(f"Period {index}: state whether the selected appliance must be on using require_device_on.")
         reference = period.get("presence_sensor")
+        if (period.get("mode") == "use" and period.get("require_device_on") is True
+                and period.get("require_presence") is False):
+            # A running appliance alone must never imply that the person performs
+            # the activity; unattended operation is represented by start_cycle.
+            period["require_presence"] = True
+            plan["assumptions"].append(
+                f"Period {index} ({period.get('start', '?')}-{period.get('end', '?')}): presence is required "
+                "while the person uses the appliance. Unattended operation is represented by start_cycle.")
+            if reference is None:
+                period.pop("presence_sensor", None)
+                continue
         if reference is None:
             if period.get("require_presence") is True:
                 period["presence_sensor"] = None
@@ -238,8 +249,11 @@ def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODE
         "Set require_device_on=true only when recognizing this labelled use requires the selected appliance to be on. "
         "Set it to false when its activation is incidental or optional. Use null for fixtures, start_cycle, and periods "
         "without labelled metered appliance use. Follow the user's explicit choices. "
-        "When require_device_on=true, decide whether require_presence should also be true, such as when watching TV. "
-        "Use false for presence when measured operation is sufficient, such as oven cooking that continues after the person steps away. "
+        "When require_device_on=true, set require_presence=true: during a use period the person is performing "
+        "the activity, and a running appliance alone never shows what the person is doing. "
+        "Decide from the activity whether it needs the person: sleeping, cooking, eating, watching TV or computer work "
+        "need presence, while washing dishes or laundry in an appliance continue without the person. "
+        "Represent such unattended appliance operation with start_cycle, never with a use period without presence. "
         "Use null for require_presence when appliance activation is optional or inapplicable. "
         "Each available object lists whether it has a power meter and the presence_pir that would detect the person "
         "at that object, after accounting for the PIR field of view and obstructions. Check both fields. "
