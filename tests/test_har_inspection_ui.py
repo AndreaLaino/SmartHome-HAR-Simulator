@@ -151,13 +151,14 @@ class HARInspectionWindowTests(_HARWindowTestSupport, unittest.TestCase):
         self.wait()
         identifier = self.panel.house_choices[self.panel.house_variables["B"].get()][1]["session_id"]
         changed = storage.load_session(identifier)
-        changed["frames"][-1]["sensor_states"]["probe-flow"]["state"] = [31]
+        # Occupancy-like readings start neutral; a recorded temperature is kept from the file.
+        changed["frames"][-1]["sensor_states"]["ambient-temperature"]["state"] = [31]
         path = storage.save_session(changed, compact=True)
         model = dict(self.model, display_name="Updated saved model")
         storage.save_model(model)
         self.load_probe()
         self.assertEqual(self.panel.probe.model["display_name"], "Updated saved model")
-        self.assertEqual(self.panel.probe.readings["B"]["probe-flow", "state"], 31)
+        self.assertEqual(self.panel.probe.readings["B"]["ambient-temperature", "state"], 31)
         original = self.panel.probe
         changed["frames"][-1]["sensor_states"] = "invalid observations"
         storage.atomic_json(path, changed)

@@ -39,13 +39,35 @@ def house_from_csv(path, catalogue):
             "origin": {"kind": "scenario-csv", "path": str(Path(path).resolve()), "sha256": digest}}
 
 
+NEUTRAL_MEASUREMENTS = {"power", "presence", "contact", "weight", "water_flow"}
+
+
+def _neutral_frame(frame, catalogue):
+    """Start like a scenario CSV: the recording supplies the layout, not its last occupant state.
+
+    Appliances are off and presence, contact, load and flow are observed at zero;
+    temperature and generic readings keep their last recorded values.
+    """
+    definitions = catalogue["sensor_categories"]
+    for sensor in frame["sensors"]:
+        measurements = {definitions.get(category_name(category, "sensor", catalogue), {}).get("measurement")
+                        for category in sensor.get("categories", [])}
+        if not measurements and sensor["type"] in ("Smart Meter", "Smartmeter"):
+            measurements = {"power"}
+        states = frame["sensor_states"].setdefault(sensor["name"], {})
+        for key, kinds in (("consumption", {"power"}), ("state", NEUTRAL_MEASUREMENTS - {"power"})):
+            if measurements & kinds:
+                states[key], sensor[key] = [0.0], 0.0
+    return frame
+
+
 def house_from_session(session):
     """Use a frozen scene as a template; edits never rewrite its recording."""
     session = validate_session(deepcopy(session))
     if not session["frames"]:
         raise ValueError("This recording contains no scene observations.")
     return {"house_id": session["house_id"], "house_label": session["house_label"],
-            "catalogue": session["catalogue"], "frame": session["frames"][-1],
+            "catalogue": session["catalogue"], "frame": _neutral_frame(session["frames"][-1], session["catalogue"]),
             "temperature_baselines": deepcopy((session.get("generator", {}).get("temperature_simulation") or {}).get("baselines", {})),
             "origin": {"kind": "recorded-template", "session_id": session["session_id"],
                        "provenance": session.get("provenance", "unverified"),
