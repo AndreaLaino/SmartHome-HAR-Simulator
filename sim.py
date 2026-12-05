@@ -1,6 +1,7 @@
 #sim.py
 from PIL import Image, ImageTk
 from datetime import datetime
+from pathlib import Path
 from door import interaction_with_door, draw_all_doors
 from sensor import (
     TemperatureSensorAdapter,
@@ -621,8 +622,12 @@ def _run_interaction_flow(canvas, event, timer_app_instance, runtime_sources: di
     _refresh_room_power(canvas, runtime_sources)
 
 
+AVATAR_IMAGE_PATH = Path(__file__).resolve().parent / "images" / "omino.png"
+
+
 def initialize_avatar_image():
-    image = Image.open("images/omino.png")
+    # Resolve from the project, not the launch directory, so Manual mode works from any CWD.
+    image = Image.open(AVATAR_IMAGE_PATH)
     image = image.resize((20, 27))
     return ImageTk.PhotoImage(image)
 

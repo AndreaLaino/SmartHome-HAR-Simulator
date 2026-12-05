@@ -4,7 +4,7 @@ import os, re, json, tkinter as tk
 from tkinter import messagebox
 from typing import Dict, Any
 
-from sensor import sensors
+from sensor import sensors, SENSOR_MAP_PATH
 from read import read_sensors, read_devices
 from app.logging_setup import setup_logging
 from app.ui.theme import apply_theme_tree, get_widget_theme_mode
@@ -121,7 +121,8 @@ def _smart_meter_display_name(sensor_name: str, sensor_states: dict) -> str:
 
     return _normalize_device_label(sensor_name)
 
-def _load_sensor_map_json(path="sensor_map.json") -> Dict[str, Any]:
+# Share the project-level file read by sensor.py and graph.py, independent of the launch directory.
+def _load_sensor_map_json(path=SENSOR_MAP_PATH) -> Dict[str, Any]:
     try:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
@@ -131,7 +132,7 @@ def _load_sensor_map_json(path="sensor_map.json") -> Dict[str, Any]:
         logger.exception("Failed to load sensor_map.json")
     return {}
 
-def _save_sensor_map_json(mapping: dict, path="sensor_map.json"):
+def _save_sensor_map_json(mapping: dict, path=SENSOR_MAP_PATH):
     try:
         with open(path, "w", encoding="utf-8") as f:
             json.dump(mapping, f, ensure_ascii=False, indent=2)

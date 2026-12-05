@@ -266,8 +266,6 @@ afterwards.
 To train from existing recordings or record source/target sessions, use
 **Training > Learned activity recognition…** and the recording controls below
 the map. The avatar remains under manual control.
-See [the Italian routine generator guide](docs/routine_generator_it.md) for setup,
-supported actions, and experimental limits.
 
 The panel starts with 12 activity labels: cooking, eating, relaxing, sleeping,
 working, cleaning, laundry, washing dishes, using the bathroom, showering,
@@ -358,8 +356,7 @@ saves observations, labels, model fingerprint, input values, profile definitions
 appliance switches, thermal baselines, sensor availability, simulation seed and scores.
 All edited probes are **synthetic**, even when based on a physical recording;
 they are not independent held-out estimates of transfer performance. Human labels
-alone do not establish real sensor acquisition. See the
-[two-house probe and tree export guide](docs/har_comparison_it.md).
+alone do not establish real sensor acquisition.
 
 In the model naming dialog, optionally check **Export all tree images**. This also
 works when training from the daily routine generator. A folder alongside the model
@@ -397,8 +394,7 @@ and source-house name in their metadata.
 
 Try the [source oven/TV scenario](examples/learned_har/source_oven_tv.csv) and
 [target microwave/console scenario](examples/learned_har/target_microwave_console.csv).
-Follow the [Italian click-by-click guide](docs/learned_har_it.md) for a demo,
-recording your own sessions, and preserving data. Shared categories, sessions,
+Shared categories, sessions,
 models and reports live under `har_data/`; scenario CSVs preserve house identity,
 custom categories and the selected model ID. Copy both when moving the project.
 
