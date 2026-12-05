@@ -621,3 +621,9 @@ selected clustering mode, value of `K`, and generated output directory. Do not
 store credentials, private sensor addresses, or large raw datasets in the
 public repository. Git LFS or an external data store should be used when those
 artifacts must be shared.
+
+## License and Citation
+
+This project is released under the [MIT License](LICENSE). If you use it in
+academic work, please cite it using the metadata in [CITATION.cff](CITATION.cff);
+GitHub's **Cite this repository** button provides APA and BibTeX formats.
