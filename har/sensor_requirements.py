@@ -5,6 +5,7 @@ import csv
 import io
 
 from har.catalogue import category_name
+from har.features import cycle_type_key
 from har.pir_context import room_index
 from har.routines import matches_routine_object
 from har.temporal import training_routine_plans
@@ -61,6 +62,15 @@ def _conditions(frame, alternatives, catalogue, links):
                     yield {meter: "on", **dict.fromkeys(pirs, "off")}
 
 
+def _cycle_conditions(frame, kinds, links):
+    """A cycle activity is learned only from its appliance meter's cycle start."""
+    meters = links[0]
+    for device in frame["devices"]:
+        if not is_fixture(device) and cycle_type_key(device["type"]) in kinds:
+            for meter in meters.get(device["name"], ()):
+                yield {meter: "on"}
+
+
 def _routine_inputs(sources, catalogue, labels):
     objects_by_label, sensors_by_label = defaultdict(set), defaultdict(set)
     for session, frame, (meters, weights, pirs) in sources:
@@ -107,19 +117,33 @@ def sensor_requirements_csv(model, sessions):
     writer = csv.writer(output)
     writer.writerow(["Activity", "Routine objects", "Routine sensors", *sensors, "Notes"])
     requirements = model.get("presence_requirements", {})
+    cycle_types = model.get("cycle_types_by_activity", {})
     for label in model["labels"]:
         rows = set()
         routine = (", ".join(sorted(objects_by_label[label])), ", ".join(sorted(sensors_by_label[label])))
-        for _, frame, links in sources if label in requirements else ():
+        for _, frame, links in sources:
             installed = {sensor["name"] for sensor in frame["sensors"]}
-            for condition in _conditions(frame, requirements[label], catalogue, links):
+            if label in requirements:
+                conditions = _conditions(frame, requirements[label], catalogue, links)
+            elif label in cycle_types:
+                conditions = _cycle_conditions(frame, {cycle_type_key(kind) for kind in cycle_types[label]}, links)
+            else:
+                # No fixed condition: the model learns this activity from every sensor.
+                conditions = [{}]
+            for condition in conditions:
                 rows.add(tuple(condition.get(sensor, "independent") if sensor in installed else "" for sensor in sensors))
         if rows:
-            note = "Alternative condition for this activity." if len(rows) > 1 else ""
+            if label in requirements or label in cycle_types:
+                note = "Alternative condition for this activity." if len(rows) > 1 else ""
+                if label in cycle_types:
+                    note = " ".join(filter(None, ["Learned only from the appliance's cycle start.", note]))
+            else:
+                note = "No fixed sensor condition is declared; the model learns this activity from all sensors."
             for row in sorted(rows):
                 writer.writerow([label, *routine, *row, note])
         else:
-            note = ("Sensor requirement could not be resolved in the source layout." if label in requirements
-                    else "No fixed sensor condition is declared for this activity.")
+            note = ("Sensor requirement could not be resolved in the source layout."
+                    if label in requirements or label in cycle_types
+                    else "No source layout is available for this activity.")
             writer.writerow([label, *routine, *([""] * len(sensors)), note])
     return output.getvalue()

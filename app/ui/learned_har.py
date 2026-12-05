@@ -191,7 +191,7 @@ def format_evaluation(report: dict) -> str:
         lines.append("DATA ORIGIN UNVERIFIED: human labels alone do not establish physical sensor acquisition.\n")
     lines.append(f"Labelled test observations: {count}")
     for name, label in (("exact_match_accuracy", "Exact activity-set accuracy"), ("micro_f1", "Micro F1"),
-                        ("macro_f1", "Macro F1"), ("coverage", "Coverage (all activities decided)")):
+                        ("macro_f1", "Macro F1"), ("coverage", "Coverage (activity decisions made)")):
         value = report.get(name)
         if isinstance(value, (int, float)):
             lines.append(f"{label}: {100 * value:.1f}%")

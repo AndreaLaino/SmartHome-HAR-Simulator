@@ -598,6 +598,29 @@ class GeminiRoutineTests(unittest.TestCase):
             validate_plan(invalid, default_catalogue())
         post.assert_called_once()
 
+    def test_generated_powered_use_without_presence_requires_the_person(self):
+        from har.presence_policy import activity_requirements
+
+        value = plan()
+        value["periods"] = value["periods"][:2]
+        value["periods"][0].update(require_device_on=True, require_presence=False, presence_sensor=None)
+        response = Mock(status_code=200)
+        response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+            "parts": [{"text": json.dumps(value)}]}}]}
+        with patch("har.routine_llm.requests.post", return_value=response) as post:
+            result = suggest_plan("Cook with the oven.", scene(), default_catalogue(), api_key="SECRET")
+        cooking = result["plan"]["periods"][0]
+        self.assertIs(cooking["require_presence"], True)
+        self.assertNotIn("presence_sensor", cooking)
+        self.assertIn("presence is required", " ".join(result["plan"]["assumptions"]))
+        # A running appliance alone can no longer be the activity's only evidence.
+        self.assertEqual(activity_requirements([result["plan"]], {"cooking"}), {"cooking": {"Device_Cooking": True}})
+        instructions = post.call_args.kwargs["json"]["systemInstruction"]["parts"][0]["text"]
+        self.assertNotIn("oven cooking that continues", instructions)
+        self.assertIn("start_cycle", instructions)
+        # Hand-written plans keep their explicit choice.
+        self.assertIs(validate_plan(value, default_catalogue())["periods"][0]["require_presence"], False)
+
     def test_unknown_null_and_unavailable_actions_are_omitted_and_leave_unlabelled_gaps(self):
         value = plan()
         value["periods"][2].update(mode="unknown", category=None, labels=["working"])

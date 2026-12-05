@@ -17,7 +17,8 @@ from uuid import uuid4
 
 from har.catalogue import category_name, validate_catalogue, validate_catalogue_compatibility
 from har.features import (CYCLE_POWER_SCHEMA_VERSION, FEATURE_SCHEMA_VERSION, METERED_USE_POLICY, PRESENCE_AT_SCHEMA_VERSION,
-                          PRESENCE_SCHEMA_VERSION, SIMULATOR_USE_SCHEMA_VERSION, FeatureEncoder, encode_session)
+                          PRESENCE_SCHEMA_VERSION, SIMULATOR_USE_SCHEMA_VERSION, FeatureEncoder, cycle_type_key,
+                          encode_session)
 from har.observability import analyze_input_overlap
 from har.presence_policy import activity_eligible, activity_requirements, requirement_channels
 from har.storage import safe_identifier, validate_session
@@ -411,18 +412,22 @@ def score_predictions(labels, records):
                                "support": tp + fn, "tp": tp, "fp": fp, "fn": fn}
         tp_total, fp_total, fn_total = tp_total + tp, fp_total + fp, fn_total + fn
     denominator = 2 * tp_total + fp_total + fn_total
+    # An uncertain activity abstains only for itself: decisions about the other
+    # activities in the same observation are still scored.
+    undecided = [set(row.get("uncertain_activities", labels if row["abstained"] else [])) for row in records]
+    decided = [set(labels) - uncertain for uncertain in undecided]
+    per_activity_coverage = {label: sum(label in known for known in decided) / len(records) if records else None
+                             for label in labels}
     return {"labelled_samples": len(expected),
-            "exact_match_accuracy": sum(truth == guess and not row["abstained"]
-                                        for truth, guess, row in zip(expected, predicted, records)) / len(expected) if expected else None,
+            "exact_match_accuracy": sum(bool(known) and truth - uncertain == guess - uncertain
+                                        for truth, guess, uncertain, known in zip(expected, predicted, undecided, decided))
+                                    / len(expected) if expected else None,
             "micro_f1": 2 * tp_total / denominator if expected and denominator else None,
             "macro_f1": sum(row["f1"] for row in per_activity.values()) / len(classes) if expected and classes else None,
             "per_activity": per_activity, "unknown_activities": sorted(set(classes) - set(labels)),
-            "coverage": sum(not row["abstained"] for row in records) / len(records) if records else None,
-            "per_activity_coverage": {
-                label: sum(label not in row.get("uncertain_activities", labels if row["abstained"] else [])
-                           for row in records) / len(records) if records else None
-                for label in labels
-            },
+            "coverage": ((sum(per_activity_coverage.values()) / len(labels) if labels
+                          else sum(not row["abstained"] for row in records) / len(records)) if records else None),
+            "per_activity_coverage": per_activity_coverage,
             "predictions": records}
 
 
@@ -453,7 +458,7 @@ def _cycle_meter_types(sessions, labels, catalogue):
                 other_actions.update(activities)
                 continue
             for label in activities:
-                cycle_types.setdefault(label, set()).update(obj["type"].strip().casefold() for obj in objects)
+                cycle_types.setdefault(label, set()).update(cycle_type_key(obj["type"]) for obj in objects)
     return {label: sorted(types) for label, types in cycle_types.items() if label not in other_actions}
 
 
