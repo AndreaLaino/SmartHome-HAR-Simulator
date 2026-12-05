@@ -11,7 +11,7 @@ from unittest.mock import patch
 from har.catalogue import default_catalogue
 from har.demo import demo_sessions
 from har.features import FeatureEncoder, primitives, primitive_names
-from har.inspection import TwoHouseProbe, house_from_csv, house_from_session
+from har.inspection import TwoHouseProbe, house_from_csv, house_from_session, sensor_channels
 from har.learning import predict_vector, train_comparison
 
 
@@ -41,6 +41,22 @@ class TwoHouseProbeTests(unittest.TestCase):
         self.assertEqual(house["frame"]["pir_context"]["coverage"]["source_kitchen_motion"], ["Device_Cooking"])
         probe = TwoHouseProbe(self.model, house, house_from_csv(EXAMPLES / "target_microwave_console.csv", default_catalogue()))
         self.assertEqual(probe.model["feature_names"], self.model["feature_names"])
+
+    def test_recorded_template_starts_neutral_instead_of_at_its_last_occupant_state(self):
+        session = deepcopy(self.sessions[0])
+        last = session["frames"][-1]
+        for sensor in last["sensors"]:
+            # The recording ended with appliances running and occupancy unobserved.
+            last["sensor_states"][sensor["name"]] = {"consumption": [500.0], "state": []}
+            sensor.update(consumption=500.0, state=None)
+        original = deepcopy(session)
+        house = house_from_session(session)
+        self.assertEqual(session, original)  # The recording itself is never rewritten.
+        rows = {(row["sensor"], row["key"]): row["value"] for row in sensor_channels(house)}
+        self.assertTrue(rows)
+        self.assertEqual(set(rows.values()), {0.0})
+        probe = TwoHouseProbe(self.model, house, house_from_session(self.sessions[-1]), simulate_power=True)
+        self.assertFalse(any(state["on"] for state in probe.power_states["A"].values()))
 
     def test_zero_is_observed_and_missing_overrides_cached_nonpower_and_meter_values(self):
         probe = self.make_probe()
