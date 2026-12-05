@@ -24,8 +24,8 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python-version: ['3.10', '3.12']
     env:
-      # Coverage is measured once; the other combinations run the same tests faster.
-      MEASURE_COVERAGE: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' }}
+      # Coverage is measured once, after merging to main; pull requests run the same tests faster.
+      MEASURE_COVERAGE: ${{ github.event_name != 'pull_request' && matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12' }}
       MPLBACKEND: Agg
       AWS_EC2_METADATA_DISABLED: 'true'
       OMP_NUM_THREADS: '1'

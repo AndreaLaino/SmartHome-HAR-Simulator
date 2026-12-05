@@ -92,8 +92,9 @@ SIMULATOR_GUI_TESTS=1 python -m unittest tests.test_learned_har_ui tests.test_ha
 On Linux prefix the command with `xvfb-run -a` after the environment assignment.
 
 CI runs the headless suite on Windows and Linux with Python 3.10 and 3.12,
-measures coverage once on Linux with Python 3.12 and uploads its XML report,
-and runs the Tk smoke tests under Xvfb on Linux. Pull requests are tested once
-per push; a newer push cancels the outdated run, and pushes to `main` run fully.
+measures coverage once on Linux with Python 3.12 after merges to `main` and
+uploads its XML report, and runs the Tk smoke tests under Xvfb on Linux. Pull
+requests are tested once per push without coverage; a newer push cancels the
+outdated run, and pushes to `main` run fully.
 Physical sensor wiring, actual AWS permissions, and live LLM responses require
 separate checks in the deployment environment.
