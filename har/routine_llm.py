@@ -5,10 +5,13 @@ import json
 import re
 
 import requests
+from har.pir_context import room_index
 from har.temporal import TimeConstraintError
+from models import is_fixture
 
 from har.routines import (
-    DEFAULT_MODEL, MODES, _validated_plan_header, available_objects, resolve_plan, validate_plan,
+    DEFAULT_MODEL, MODES, PresencePlanError, _validated_plan_header, available_objects,
+    metered_device_names, pir_at_object, resolve_plan, validate_plan,
 )
 
 
@@ -33,7 +36,7 @@ def prepare_routine_plan(plan, runtime, catalogue):
                 raise ValueError("No simulated, labelled activity is available for this period.")
             checked, _ = resolve_plan({**prepared, "periods": prepared["periods"] + [single]},
                                       runtime, catalogue)
-        except TimeConstraintError:
+        except (TimeConstraintError, PresencePlanError):
             raise
         except ValueError as error:
             details = (f"{period.get('start', '?')}-{period.get('end', '?')}, "
@@ -90,6 +93,18 @@ def response_schema(catalogue):
                                              "covering the person's interaction."},
             "time_policy": {"type": "string", "enum": ["flexible", "strict"],
                             "description": "Usually flexible. Strict only for an explicit ONLY time restriction."},
+            "require_device_on": {"type": ["boolean", "null"],
+                                  "description": "True when measured power of the selected appliance is required to "
+                                                 "recognize this use activity, false when it is optional, null when inapplicable."},
+            "require_presence": {"type": ["boolean", "null"],
+                                 "description": "When require_device_on=true, true if presence is also required, false if "
+                                                "measured operation is sufficient. Null otherwise."},
+            "presence_at": {"type": ["string", "null"],
+                            "description": "Fixture type where the person is during powered use, such as Sofa for TV viewing. "
+                                           "Null for activity at the appliance or without a presence requirement."},
+            "presence_sensor": {"type": ["string", "null"],
+                                "description": "For require_presence=true, choose the PIR covering the person's position. "
+                                               "Null when a seat weight sensor is used or no PIR covers the position."},
         },
     }
     period["required"] = list(period["properties"])
@@ -150,11 +165,49 @@ def _api_error(response, api_key):
     return text[:1000]
 
 
+def _planning_objects(runtime, catalogue):
+    """Share sensor capabilities using request-local references."""
+    objects, references = [], {}
+    metered = metered_device_names(runtime)
+    weighted = {sensor.associated_device for sensor in runtime.get("sensors", []) if sensor.type == "Weight"}
+    for obj, summary in zip(runtime.get("devices", []), available_objects(runtime, catalogue)):
+        if not summary["categories"]:
+            continue
+        pir = pir_at_object(runtime, obj)
+        reference = None if pir is None else references.setdefault(pir.name, f"PIR_{len(references) + 1}")
+        entry = {**summary, "metered_power": obj.name in metered, "presence_pir": reference}
+        room = room_index(runtime.get("rooms", []), obj.x, obj.y)
+        if room is not None:
+            entry["room"] = f"Room_{room + 1}"
+        if is_fixture(obj):
+            entry.update(fixture=True, weight_sensor=obj.name in weighted)
+        objects.append(entry)
+    return objects, {reference: name for name, reference in references.items()}
+
+
+def _bind_pir_references(plan, references):
+    plan = _validated_plan_header(plan)
+    for index, period in enumerate(plan["periods"], 1):
+        if not isinstance(period, dict):
+            continue
+        if "require_device_on" not in period and period.get("require_presence") is not None:
+            raise PresencePlanError(f"Period {index}: state whether the selected appliance must be on using require_device_on.")
+        reference = period.get("presence_sensor")
+        if reference is None:
+            if period.get("require_presence") is True:
+                period["presence_sensor"] = None
+        elif not isinstance(reference, str) or reference not in references:
+            raise PresencePlanError(f"Period {index}: select one of the proposed PIR references.")
+        else:
+            period["presence_sensor"] = references[reference]
+    return plan
+
+
 def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODEL, activity_names=(),
                  allow_new_activities=True):
     if not isinstance(description, str) or not description.strip() or len(description) > 20000:
         raise ValueError("Describe one person's day using between 1 and 20000 characters.")
-    objects = [obj for obj in available_objects(runtime, catalogue) if obj["categories"]]
+    objects, pir_references = _planning_objects(runtime, catalogue)
     if not objects:
         raise ValueError("The active house has no usable objects. Open a house with devices or fixtures, "
                          "or add an object with a device category on the map.")
@@ -181,20 +234,38 @@ def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODE
         "Use time_policy=strict ONLY when the user explicitly restricts an activity to those hours "
         "(for example 'only from 22:00 to 06:00' or 'solo dalle 22 alle 6'). "
         "Split overnight windows at midnight, preserving strict on BOTH parts. Explain strict limits in assumptions. "
+        "Decide which appliance is used and explicitly whether its measured activation is necessary to recognize the activity. "
+        "Set require_device_on=true only when recognizing this labelled use requires the selected appliance to be on. "
+        "Set it to false when its activation is incidental or optional. Use null for fixtures, start_cycle, and periods "
+        "without labelled metered appliance use. Follow the user's explicit choices. "
+        "When require_device_on=true, decide whether require_presence should also be true, such as when watching TV. "
+        "Use false for presence when measured operation is sufficient, such as oven cooking that continues after the person steps away. "
+        "Use null for require_presence when appliance activation is optional or inapplicable. "
+        "Each available object lists whether it has a power meter and the presence_pir that would detect the person "
+        "at that object, after accounting for the PIR field of view and obstructions. Check both fields. "
+        "Choose a metered object for a power requirement. Leave require_device_on and require_presence null "
+        "for an unmetered object. If require_presence is true, choose where the person actually is. "
+        "For watching a TV from a Sofa, use the TV as device_type and the Sofa as presence_at if it is in the same room. "
+        "The screen can be outside the PIR's field of view. Select the presence_pir at the person's position, "
+        "or use null when the chosen fixture has a weight sensor or there is no PIR at that position. "
+        "Use null for presence_at when the person is next to the appliance or there is no presence requirement. "
+        "For a fixture activity, select its actual device_type when several fixtures share the same category, "
+        "such as a Chair at the dining table for eating and a Sofa for sitting on the sofa. "
+        "Keep different places distinct unless the description explicitly uses both. "
         "If multiple activities use the same object, keep their distinct labels and periods; "
         "the simulator can use its observed clock as context, but similar sensor signals remain ambiguous. "
         "Leave undescribed gaps out: they are unlabelled, not negative examples. "
         "Use reusable activity labels, preferring the supplied existing names when their meanings match. "
         "labels=null means unknown activity; labels=[] means explicit no tracked activity. "
-        "'use' means the person stays at and uses an existing object in the given category. "
+        "'use' means the person uses an existing object in the given category and stays at the stated "
+        "presence_at fixture if one is selected. "
         "'start_cycle' means the person starts an electrical appliance, stays for this short interval, "
         "and the appliance then runs for cycle_minutes measured from start, even after the person leaves. "
         "Never label the whole unattended washing cycle as the person's laundry activity. "
         "'outside' means absent from the house; 'idle' or 'unknown' leave indoor position unknown. "
         "category and device_type are null for outside/idle/unknown. cycle_minutes is zero except start_cycle. "
         "Select only object categories/types actually available in the supplied house. "
-        "Leave device_type null when the description permits choosing among the category's available types; "
-        "restrict it when the requested action needs a particular type. "
+        "Leave device_type null only when all available types in that category are suitable for the described action. "
         "Use device_type to distinguish e.g. Shower from Sink, or Washing_Machine from Dishwasher. "
         "If an activity cannot be represented with the available objects, use unknown and explain it. "
         "For unknown, labels must be null; the unsupported intention is not executed and cannot be training truth. "
@@ -205,7 +276,7 @@ def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODE
         "Never pair idle with a nonempty activity label list. Check mode, category and labels together before answering. "
         "Split broad bathroom/meal routines into plausible short actions only when needed; put EVERY inferred "
         "duration or action in assumptions for user review. Do not silently omit requested activities. "
-        "Do not generate sensor readings, watts, geometry, IDs or per-second observations. "
+        "Use only supplied PIR references. Do not generate numeric sensor readings, watts, geometry or real IDs. "
         "Write the routine name, assumptions and newly proposed activity labels in English, even if the "
         "description is in another language. Preserve supplied existing activity names exactly. "
         + activity_policy +
@@ -239,6 +310,7 @@ def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODE
     except (KeyError, IndexError, TypeError, json.JSONDecodeError):
         raise ValueError("Gemini returned no usable JSON plan. Retry or edit the routine manually.") from None
     try:
+        plan = _bind_pir_references(plan, pir_references)
         validated, skipped = prepare_routine_plan(plan, runtime, catalogue)
         new_names = validate_activity_policy(validated, activity_names, allow_new_activities=allow_new_activities)
     except ValueError as error:

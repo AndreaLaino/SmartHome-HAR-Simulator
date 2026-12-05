@@ -15,6 +15,7 @@ from uuid import uuid4
 DATA_DIR = Path(__file__).resolve().parent.parent / "har_data"
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _ACTIVITY_NAMES_LOCK = RLock()
+_ARCHIVE_LOCK = RLock()
 
 
 def safe_identifier(value: str) -> str:
@@ -27,12 +28,16 @@ def safe_identifier(value: str) -> str:
 def atomic_json(path: str | Path, payload) -> None:
     """Write complete, finite JSON before atomically replacing a prior file."""
     content = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    _atomic_text(path, content)
+
+
+def _atomic_text(path: str | Path, content: str, *, encoding="utf-8") -> None:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=destination.parent,
+            mode="w", encoding=encoding, newline="", dir=destination.parent,
             prefix=f".{destination.name}.", suffix=".tmp", delete=False,
         ) as stream:
             temporary = stream.name
@@ -162,6 +167,41 @@ def ensure_data() -> Path:
     return Path(DATA_DIR)
 
 
+def house_directory(kind: str, house_id: str, house_label: str) -> Path:
+    """Find a house's archive folder by its stable identifier, even after a rename."""
+    if kind not in {"sessions", "models"}:
+        raise ValueError("Invalid HAR archive type")
+    parent = Path(DATA_DIR) / kind
+    identifier = safe_identifier(house_id)
+    suffix = f"--{identifier}"
+    existing = sorted(path for path in parent.glob(f"*{suffix}")
+                      if path.is_dir() and path.name.partition("--")[2] == identifier)
+    if existing:
+        return existing[0]
+    name = re.sub(r"[^A-Za-z0-9_]+", "_", house_label).strip("_")[:40] or "House"
+    return parent / f"{name}{suffix}"
+
+
+def _archive_files(kind: str, filename="*.json"):
+    """Read both legacy flat files and house folders, excluding nested exports."""
+    parent = Path(DATA_DIR) / kind
+    seen = set()
+    for pattern in (filename, f"*--*/{filename}"):
+        for path in sorted(parent.glob(pattern)):
+            if path.name not in seen and path.is_file():
+                seen.add(path.name)
+                yield path
+
+
+def _archive_path(kind: str, identifier: str) -> Path:
+    name = f"{safe_identifier(identifier)}.json"
+    return next(_archive_files(kind, name), Path(DATA_DIR) / kind / name)
+
+
+def session_path(session_id: str) -> Path:
+    return _archive_path("sessions", session_id)
+
+
 def validate_session(session: dict) -> dict:
     if not isinstance(session, dict) or session.get("schema_version") != 1:
         raise ValueError("Unsupported HAR session schema")
@@ -236,25 +276,30 @@ def validate_session(session: dict) -> dict:
 
 def save_session(session: dict, *, compact=False) -> Path:
     session = validate_session(session)
-    path = ensure_data() / "sessions" / f"{session['session_id']}.json"
+    ensure_data()
     # Register first: failures leave the previous session and live recording intact.
     register_activity_names(list(dict.fromkeys(
         label for frame in session["frames"] for label in (frame.get("labels") or [])
     )))
+    payload = session
     if compact:
         from har.session_codec import pack_session
 
-        atomic_json(path, pack_session(session))
-    else:
-        atomic_json(path, session)
+        payload = pack_session(session)
+    with _ARCHIVE_LOCK:
+        path = session_path(session["session_id"])
+        if not path.is_file():
+            path = house_directory("sessions", session["house_id"], session["house_label"]) / path.name
+        atomic_json(path, payload)
     return path
 
 
 def list_sessions() -> list[dict]:
     sessions = []
-    for path in sorted((ensure_data() / "sessions").glob("*.json")):
+    ensure_data()
+    for path in _archive_files("sessions"):
         try:
-            sessions.append(load_session(path.stem))
+            sessions.append(_read_session(path))
         except (OSError, ValueError, TypeError):
             continue
     return sessions
@@ -262,36 +307,62 @@ def list_sessions() -> list[dict]:
 
 def load_session(session_id: str) -> dict:
     """Read and fully validate one recording, expanding lossless deltas if present."""
-    identifier = safe_identifier(session_id)
-    session = validate_session(read_json(Path(DATA_DIR) / "sessions" / f"{identifier}.json"))
-    if session["session_id"] != identifier:
+    return _read_session(session_path(session_id))
+
+
+def _read_session(path: Path) -> dict:
+    session = validate_session(read_json(path))
+    if session["session_id"] != path.stem:
         raise ValueError("Session identifier does not match its file")
     return session
 
 
-def save_model(model: dict) -> Path:
+def sensor_csv_path(model_path: Path) -> Path:
+    return model_path.with_name(f"{model_path.stem}_sensor_requirements.csv")
+
+
+def save_model(model: dict, *, group_by_house=False, sensor_csv=None) -> Path:
     if not isinstance(model, dict):
         raise ValueError("A model must be a JSON object")
     identifier = safe_identifier(model.get("model_id"))
-    path = ensure_data() / "models" / f"{identifier}.json"
+    ensure_data()
     register_activity_names(model.get("labels", []))
-    atomic_json(path, model)
+    with _ARCHIVE_LOCK:
+        path = _archive_path("models", identifier)
+        if group_by_house and not path.is_file():
+            path = house_directory("models", model["source_house_id"], model.get("source_house_label", "House")) / path.name
+        if sensor_csv is None:
+            atomic_json(path, model)
+        else:
+            csv_path = sensor_csv_path(path)
+            if path.exists() or csv_path.exists():
+                raise FileExistsError("A model or its sensor requirements CSV already exists for this identifier.")
+            _atomic_text(csv_path, sensor_csv, encoding="utf-8-sig")
+            try:
+                atomic_json(path, model)
+            except BaseException:
+                csv_path.unlink(missing_ok=True)
+                raise
     return path
 
 
 def load_model(model_id: str) -> dict:
-    identifier = safe_identifier(model_id)
-    data = read_json(ensure_data() / "models" / f"{identifier}.json")
-    if data.get("model_id") != identifier:
+    return _read_model(_archive_path("models", model_id))
+
+
+def _read_model(path: Path) -> dict:
+    data = read_json(path)
+    if data.get("model_id") != path.stem:
         raise ValueError("Model identifier does not match its file")
     return data
 
 
 def list_models() -> list[dict]:
     result = []
-    for path in sorted((ensure_data() / "models").glob("*.json")):
+    ensure_data()
+    for path in _archive_files("models"):
         try:
-            result.append(load_model(path.stem))
+            result.append(_read_model(path))
         except (OSError, ValueError, TypeError):
             continue
     return result
@@ -328,7 +399,7 @@ def _file_metadata(filename: str, kind: str, signature: tuple) -> dict:
 
 def _list_metadata(kind: str) -> list[dict]:
     result = []
-    for path in sorted((Path(DATA_DIR) / kind).glob("*.json")):
+    for path in _archive_files(kind):
         try:
             info = path.stat()
             signature = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)

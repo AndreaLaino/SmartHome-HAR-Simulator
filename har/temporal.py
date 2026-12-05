@@ -63,9 +63,8 @@ def strict_windows(periods):
     return windows
 
 
-def training_time_constraints(sessions, labels):
-    """Read explicit constraints from training plans only, never held-out data."""
-    result = {}
+def training_routine_plans(sessions):
+    """Read original plans from the supplied source training split."""
     for session in sessions:
         generator = session.get("generator")
         if not isinstance(generator, dict):
@@ -74,8 +73,14 @@ def training_time_constraints(sessions, labels):
         plan = batch.get("original_plan") if isinstance(batch, dict) else None
         if plan is None:
             plan = generator.get("plan")
-        if not isinstance(plan, dict):
-            continue
+        if isinstance(plan, dict):
+            yield plan
+
+
+def training_time_constraints(sessions, labels):
+    """Read explicit constraints from training plans only, never held-out data."""
+    result = {}
+    for plan in training_routine_plans(sessions):
         for label, intervals in strict_windows(plan.get("periods", [])).items():
             if label not in labels:
                 continue

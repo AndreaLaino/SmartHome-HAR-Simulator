@@ -15,14 +15,17 @@ import random
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from har.catalogue import validate_catalogue, validate_catalogue_compatibility
-from har.features import FEATURE_SCHEMA_VERSION, FeatureEncoder, encode_session
+from har.catalogue import category_name, validate_catalogue, validate_catalogue_compatibility
+from har.features import (CYCLE_POWER_SCHEMA_VERSION, FEATURE_SCHEMA_VERSION, METERED_USE_POLICY, PRESENCE_AT_SCHEMA_VERSION,
+                          PRESENCE_SCHEMA_VERSION, SIMULATOR_USE_SCHEMA_VERSION, FeatureEncoder, encode_session)
 from har.observability import analyze_input_overlap
+from har.presence_policy import activity_eligible, activity_requirements, requirement_channels
 from har.storage import safe_identifier, validate_session
 from har.temporal import (
-    FLEXIBLE_CLOCK_SHIFT_PROBABILITY, TIME_SCHEMA_VERSION, clock_features, training_clock_augmentation,
-    training_time_constraints, validate_time_context,
+    FLEXIBLE_CLOCK_SHIFT_PROBABILITY, TIME_SCHEMA_VERSION, clock_features, habit_context_labels,
+    training_clock_augmentation, training_routine_plans, training_time_constraints, validate_time_context,
 )
+from models import is_fixture
 
 
 ALGORITHM_NAMES = {"random_forest": "Random Forest", "gradient_boosting": "Gradient Boosting"}
@@ -58,7 +61,12 @@ def _check_dictionary(session, catalogue):
                     raise ValueError("A recorded object uses a category absent from its frozen dictionary.")
 
 
-def _export_forest(forest, label_count):
+def _tree_features(tree, columns):
+    features = tree.feature.tolist()
+    return features if columns is None else [columns[index] if index >= 0 else index for index in features]
+
+
+def _export_forest(forest, label_count, columns=None):
     classes = forest.classes_ if label_count > 1 else [forest.classes_]
     result = []
     for estimator in forest.estimators_:
@@ -73,18 +81,18 @@ def _export_forest(forest, label_count):
                 probabilities.append(float(values[index]) / total if total else 0.0)
             positive.append(probabilities)
         result.append({"left": tree.children_left.tolist(), "right": tree.children_right.tolist(),
-                       "feature": tree.feature.tolist(), "threshold": tree.threshold.tolist(), "positive": positive})
+                       "feature": _tree_features(tree, columns), "threshold": tree.threshold.tolist(), "positive": positive})
     return result
 
 
-def _export_boosting(estimator):
+def _export_boosting(estimator, columns=None):
     """Export binary log-loss boosting without pickles or sklearn at inference."""
     probability = float(estimator.init_.class_prior_[1])
     trees = []
     for stage in estimator.estimators_:
         tree = stage[0].tree_
         trees.append({"left": tree.children_left.tolist(), "right": tree.children_right.tolist(),
-                      "feature": tree.feature.tolist(), "threshold": tree.threshold.tolist(),
+                      "feature": _tree_features(tree, columns), "threshold": tree.threshold.tolist(),
                       "values": tree.value[:, 0, 0].tolist()})
     return {"trees": trees, "initial_log_odds": math.log(probability / (1 - probability)),
             "learning_rate": float(estimator.learning_rate), "threshold": .5, "minimum_certainty": .55}
@@ -144,10 +152,28 @@ def _validate_model(model):
     encoder = FeatureEncoder(catalogue, model.get("window_seconds"), schema_version=model.get("feature_schema_version", 1))
     if model.get("feature_names") != encoder.feature_names:
         raise ValueError("Model input schema does not match its category dictionary.")
-    if model.get("feature_schema_version") == TIME_SCHEMA_VERSION:
+    if encoder.schema_version >= TIME_SCHEMA_VERSION:
         validate_time_context(model.get("time_context"), labels)
     elif "time_context" in model:
         raise ValueError("Routine time context requires the clock-aware feature schema.")
+    requirements = model.get("presence_requirements", {})
+    if not isinstance(requirements, dict) or (requirements and encoder.schema_version < PRESENCE_SCHEMA_VERSION) or any(
+            label not in labels or not isinstance(alternatives, dict) or not alternatives
+            or any(category not in catalogue["device_categories"] or (
+                type(required) is not bool and (
+                    encoder.schema_version < PRESENCE_AT_SCHEMA_VERSION or not isinstance(required, list) or not required
+                    or any(place is not None and place not in catalogue.get("presence_locations", {}).get(category, ())
+                           for place in required)))
+                   for category, required in alternatives.items())
+            for label, alternatives in requirements.items()):
+        raise ValueError("Invalid activity presence requirements.")
+    cycle_types = model.get("cycle_types_by_activity", {})
+    if (not isinstance(cycle_types, dict)
+            or bool(cycle_types) != (encoder.schema_version >= CYCLE_POWER_SCHEMA_VERSION)
+            or any(label not in labels or not isinstance(types, list) or not types
+                   or any(kind not in catalogue["cycle_power_types"] for kind in types)
+                   for label, types in cycle_types.items())):
+        raise ValueError("Invalid activity cycle meter types.")
     if model["kind"] == COMPARISON_KIND:
         models = model.get("models")
         if not isinstance(models, dict) or set(models) != set(ALGORITHM_NAMES):
@@ -163,6 +189,10 @@ def _validate_model(model):
                 raise ValueError("Compared models must use the same feature schema version.")
             if child.get("time_context") != model.get("time_context"):
                 raise ValueError("Compared models must use identical routine time context.")
+            if child.get("presence_requirements", {}) != requirements:
+                raise ValueError("Compared models must use identical activity presence requirements.")
+            if child.get("cycle_types_by_activity", {}) != cycle_types:
+                raise ValueError("Compared models must use identical cycle meter types.")
             if child.get("input_diagnostics") != model.get("input_diagnostics"):
                 raise ValueError("Compared models must use identical source input diagnostics.")
             if any(field not in model or child.get(field) != model[field] for field in _SHARED_FIELDS):
@@ -259,6 +289,9 @@ def predict_vector(model, vector):
     if model.get("kind") in {"independent_category_random_forest", "independent_gradient_boosting"}:
         boosting = model["kind"] == "independent_gradient_boosting"
         scores, confidences, uncertain, activities, excluded = {}, {}, [], [], []
+        requirements = model.get("presence_requirements", {})
+        cycle_types = model.get("cycle_types_by_activity", {})
+        measured = dict(zip(model["feature_names"], vector)) if requirements or cycle_types else {}
         observations_missing = bool(context) and not any(value > 0 for name, value in zip(model["feature_names"], vector)
             if name.startswith("sensor/") and name.endswith("/observed/latest"))
         for label in model["labels"]:
@@ -268,9 +301,14 @@ def predict_vector(model, vector):
             scores[label] = probability
             certainty = confidences[label] = max(probability, 1 - probability)
             intervals = context["strict_windows"].get(label) if context else None
+            eligible = activity_eligible(requirements[label], measured) if label in requirements else True
+            cycle_unobserved = label in cycle_types and not any(
+                measured[f"cycle_power/{kind}/observed/latest"] for kind in cycle_types[label])
             if intervals and clock is not None and not any(start <= clock < end for start, end in intervals):
                 excluded.append(label)
-            elif context and (clock is None or observations_missing):
+            elif eligible is False:
+                continue
+            elif eligible is None or cycle_unobserved or (context and (clock is None or observations_missing)):
                 uncertain.append(label)
             elif certainty + 1e-12 < detector["minimum_certainty"]:
                 uncertain.append(label)
@@ -388,6 +426,37 @@ def score_predictions(labels, records):
             "predictions": records}
 
 
+def _cycle_meter_types(sessions, labels, catalogue):
+    """Find activities whose planned actions are all starts of metered cycles."""
+    from har.routines import matches_routine_object
+
+    cycle_types, other_actions = {}, set()
+    measurements = catalogue["sensor_categories"]
+    for session in sessions:
+        plan = next(training_routine_plans([session]), None)
+        if plan is None:
+            other_actions.update(label for frame in session["frames"] for label in frame.get("labels") or ())
+            continue
+        layout = session["frames"][0]
+        metered = {sensor.get("associated_device") for sensor in layout["sensors"] if any(
+            measurements.get(category_name(category, "sensor", catalogue), {}).get("measurement") == "power"
+            for category in sensor["categories"])}
+        for period in plan.get("periods", []):
+            activities = labels.intersection(period.get("labels") or ())
+            if not activities:
+                continue
+            if period["mode"] != "start_cycle":
+                other_actions.update(activities)
+                continue
+            objects = [obj for obj in layout["devices"] if matches_routine_object(period, obj, catalogue)]
+            if not objects or any(obj["name"] not in metered for obj in objects):
+                other_actions.update(activities)
+                continue
+            for label in activities:
+                cycle_types.setdefault(label, set()).update(obj["type"].strip().casefold() for obj in objects)
+    return {label: sorted(types) for label, types in cycle_types.items() if label not in other_actions}
+
+
 def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algorithm="random_forest",
                  feature_schema_version=None, progress=None, on_diagnostics=None, _encoding_cache=None):
     """Fit on source sessions; target observations and labels are never inspected."""
@@ -414,13 +483,44 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     random.Random(seed).shuffle(source)
     held_out = max(1, len(source) // 5)
     training, validation, testing = source[2 * held_out:], source[:held_out], source[held_out:2 * held_out]
-    if feature_schema_version is None:
-        feature_schema_version = (TIME_SCHEMA_VERSION if any(frame.get("clock_seconds") is not None
-            for session in training for frame in session["frames"]) else FEATURE_SCHEMA_VERSION)
+    training_labels = {label for session in training for frame in session["frames"] for label in (frame.get("labels") or [])}
+    plans = list(training_routine_plans(training))
+    requirements = activity_requirements(plans, training_labels)
     catalogue = validate_catalogue(training[0]["catalogue"])
+    cycle_types = (_cycle_meter_types(training, training_labels, catalogue)
+                   if feature_schema_version is None or feature_schema_version >= CYCLE_POWER_SCHEMA_VERSION else {})
+    presence_locations = {}
+    for plan in plans:
+        for period in plan.get("periods", []):
+            place = period.get("presence_at")
+            if place is not None and training_labels.intersection(period.get("labels") or ()):
+                presence_locations.setdefault(period["category"], set()).add(place.casefold())
+    if feature_schema_version is None:
+        if cycle_types:
+            feature_schema_version = CYCLE_POWER_SCHEMA_VERSION
+        elif presence_locations:
+            feature_schema_version = PRESENCE_AT_SCHEMA_VERSION
+        elif requirements:
+            feature_schema_version = PRESENCE_SCHEMA_VERSION
+        elif any(session["generator"].get("appliance_use_policy") == METERED_USE_POLICY
+               for session in training if isinstance(session.get("generator"), dict)):
+            feature_schema_version = SIMULATOR_USE_SCHEMA_VERSION
+        else:
+            feature_schema_version = (TIME_SCHEMA_VERSION if any(frame.get("clock_seconds") is not None
+                for session in training for frame in session["frames"]) else FEATURE_SCHEMA_VERSION)
+    if cycle_types:
+        catalogue["cycle_power_types"] = sorted({kind for types in cycle_types.values() for kind in types})
+    if presence_locations:
+        if feature_schema_version < PRESENCE_AT_SCHEMA_VERSION:
+            raise ValueError("Presence at a fixture requires the location-aware feature schema.")
+        catalogue["presence_locations"] = {category: sorted(places) for category, places in presence_locations.items()}
+        catalogue["presence_location_types"] = sorted({device["type"].casefold() for session in training
+            for frame in session["frames"][:1] for device in frame["devices"] if is_fixture(device)})
     names = FeatureEncoder(catalogue, window_seconds, schema_version=feature_schema_version).feature_names
-    activity_count = len({label for session in training for frame in session["frames"]
-                          for label in (frame.get("labels") or [])})
+    clock_aware = feature_schema_version >= TIME_SCHEMA_VERSION
+    if requirements and feature_schema_version < PRESENCE_SCHEMA_VERSION:
+        raise ValueError("Activity presence requirements need the metered presence feature schema.")
+    activity_count = len(training_labels)
     total_steps = len(training) + activity_count + 2
 
     def advance(done):
@@ -441,7 +541,7 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     if not labels:
         raise ValueError("Training sessions need labelled positive activities as well as explicit no-activity examples.")
     constraints = training_time_constraints(training, labels)
-    if constraints and feature_schema_version != TIME_SCHEMA_VERSION:
+    if constraints and not clock_aware:
         raise ValueError("Explicit activity time limits require training with observed simulated clocks.")
     import numpy as np
     import sklearn
@@ -455,35 +555,48 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
                        if frame.get("labels") is not None]
     diagnostics = analyze_input_overlap(names, x, y, labels, catalogue,
         synthetic=[session.get("provenance") == "scripted-synthetic" for session, _ in labelled_frames],
-        clocks=[frame.get("clock_seconds") if feature_schema_version == TIME_SCHEMA_VERSION else None
+        clocks=[frame.get("clock_seconds") if clock_aware else None
                 for _, frame in labelled_frames])
     diagnostics["source_house_id"] = source_house_id
     if on_diagnostics is not None:
         on_diagnostics(copy.deepcopy(diagnostics))
     augmented_clocks = 0
-    if feature_schema_version == TIME_SCHEMA_VERSION:
+    if clock_aware:
         clocks = training_clock_augmentation(training, seed)
         for index, clock in enumerate(clocks):
             if clock is not None:
                 x[index, -4:] = clock_features({"clock_seconds": clock})
                 augmented_clocks += 1
     classifiers = {}
+    contextual_labels = {label for plan in plans for label in habit_context_labels(plan)}
     parameters = ({"n_estimators": 128, "max_depth": 12, "min_samples_leaf": 2,
                    "max_features": 1.0, "class_weight": "balanced_subsample", "random_state": seed, "n_jobs": 1}
                   if algorithm == "random_forest" else
                   {"n_estimators": 128, "learning_rate": .1, "max_depth": 3,
                    "min_samples_leaf": 2, "loss": "log_loss", "random_state": seed})
     for column, label in enumerate(labels):
+        selected = None
+        if label in requirements:
+            channels = {name for pair in requirement_channels(requirements[label]) for name in pair}
+        elif label in cycle_types:
+            channels = {f"cycle_power/{kind}/{measurement}" for kind in cycle_types[label] for measurement in
+                        ("observed/latest", "active/latest", "active/age_since_change")}
+        else:
+            channels = set()
+        if channels:
+            selected = [index for index, name in enumerate(names)
+                        if name in channels or (label in contextual_labels and name.startswith("clock/"))]
+        inputs = x if selected is None else x[:, selected]
         # With sparse category channels, random feature subsets can favor the
         # absence of another activity over this activity's own sensor evidence.
         # Let each binary tree compare every observed input at each split.
         if algorithm == "random_forest":
-            forest = RandomForestClassifier(**parameters).fit(x, y[:, column])
-            classifiers[label] = {"trees": _export_forest(forest, 1), "threshold": .5, "minimum_certainty": .55}
+            forest = RandomForestClassifier(**parameters).fit(inputs, y[:, column])
+            classifiers[label] = {"trees": _export_forest(forest, 1, selected), "threshold": .5, "minimum_certainty": .55}
         else:
             weights = compute_sample_weight("balanced", y[:, column])
-            estimator = GradientBoostingClassifier(**parameters).fit(x, y[:, column], sample_weight=weights)
-            classifiers[label] = _export_boosting(estimator)
+            estimator = GradientBoostingClassifier(**parameters).fit(inputs, y[:, column], sample_weight=weights)
+            classifiers[label] = _export_boosting(estimator, selected)
         advance(len(training) + column + 1)
     model = {"schema_version": 2,
              "kind": "independent_category_random_forest" if algorithm == "random_forest" else "independent_gradient_boosting",
@@ -505,9 +618,11 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
              "training_provenance": sorted({session.get("provenance", "human-labelled") for session in training}),
              "seed": seed, "training_samples": len(rows),
              "confidence_note": "Model confidence is uncalibrated, including on another house."}
+    if cycle_types:
+        model["cycle_types_by_activity"] = cycle_types
     if diagnostics["warnings"]:
         model["confidence_note"] += " Source training contains conflicting sensor-input patterns; review input_diagnostics."
-    if feature_schema_version == TIME_SCHEMA_VERSION:
+    if clock_aware:
         observed = sum(vector[-4] > 0 for vector, _ in rows)
         model["time_context"] = {"kind": "sensors-and-routine-clock", "strict_windows": constraints,
                                  "observed_training_samples": observed}
@@ -518,6 +633,10 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
                 "eligible_shift_probability": FLEXIBLE_CLOCK_SHIFT_PROBABILITY,
             }
         model["confidence_note"] += " Predictions also depend on the person's routine and simulated clock."
+    if feature_schema_version >= SIMULATOR_USE_SCHEMA_VERSION:
+        model["confidence_note"] += " Appliance-use features are derived from meter and PIR readings."
+    if requirements:
+        model["presence_requirements"] = requirements
     validate_model(model)
     model["source_validation_metrics"] = _score(model, validation, _encoding_cache=_encoding_cache)
     advance(total_steps - 1)
@@ -549,6 +668,12 @@ def train_comparison(sessions, source_house_id, *, window_seconds=600, seed=42, 
     if "time_context" in primary:
         model["time_context"] = copy.deepcopy(primary["time_context"])
         model["confidence_note"] += " Predictions also depend on the person's routine and simulated clock."
+    if model["feature_schema_version"] >= SIMULATOR_USE_SCHEMA_VERSION:
+        model["confidence_note"] += " Appliance-use features are derived from meter and PIR readings."
+    if "presence_requirements" in primary:
+        model["presence_requirements"] = copy.deepcopy(primary["presence_requirements"])
+    if "cycle_types_by_activity" in primary:
+        model["cycle_types_by_activity"] = copy.deepcopy(primary["cycle_types_by_activity"])
     for field in ("source_validation_metrics", "source_test_metrics"):
         model[field] = {"algorithms": {algorithm: child[field] for algorithm, child in models.items()}}
     return validate_model(model)

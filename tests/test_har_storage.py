@@ -2,6 +2,8 @@
 
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor
+import csv
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -84,6 +86,91 @@ class CategoryStorageTests(unittest.TestCase):
             storage.load_session(session["session_id"])
         with self.assertRaises(ValueError):
             storage.load_session("../outside")
+
+    def test_grouped_and_flat_archives_can_be_loaded_by_id(self):
+        session = self.session()
+        path = storage.save_session(session, compact=True)
+        self.assertIn("Kitchen_A", path.parent.name)
+        self.assertEqual(path.parent.parent, storage.DATA_DIR / "sessions")
+        renamed = dict(session, session_id="second-session", house_label="Renamed kitchen")
+        self.assertEqual(storage.save_session(renamed).parent, path.parent)
+        legacy = self.session("legacy-session")
+        storage.atomic_json(storage.DATA_DIR / "sessions" / "legacy-session.json", legacy)
+        self.assertEqual(storage.load_session("legacy-session"), legacy)
+        self.assertCountEqual([row["session_id"] for row in storage.list_session_metadata()],
+                              ["session-a", "second-session", "legacy-session"])
+
+        model = {"model_id": "grouped-model", "source_house_id": session["house_id"],
+                 "source_house_label": session["house_label"], "labels": ["cooking"]}
+        table = "Activity,oven-meter\r\ncooking,on\r\n"
+        model_path = storage.save_model(model, group_by_house=True, sensor_csv=table)
+        self.assertEqual(model_path.parent.name, path.parent.name)
+        self.assertEqual(storage.load_model(model["model_id"]), model)
+        self.assertEqual(storage.list_model_metadata()[0]["model_id"], model["model_id"])
+        with storage.sensor_csv_path(model_path).open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual(stream.read(), table)
+
+    def test_sensor_csv_uses_source_requirements_and_marks_missing_conditions(self):
+        from har.runtime import capture_frame
+        from har.sensor_requirements import sensor_requirements_csv
+
+        session = self.session()
+        runtime = {"devices": [Device("oven", 50, 0, "Oven", 1000, 0, 0, 1000),
+                               Device("tv", 400, 0, "TV", 120, 0, 0, 120)],
+                   "sensors": [Sensor("sm1", 50, 5, "Smart Meter", 0, 1000, 1, 0, associated_device="oven"),
+                               Sensor("sm2", 400, 5, "Smart Meter", 0, 120, 1, 0, associated_device="tv"),
+                               Sensor("pir1", 0, 0, "PIR", 0, 1, 1, 0, direction=0),
+                               Sensor("pir_tv", 390, 0, "PIR", 0, 1, 1, 0, direction=0)],
+                   "walls": [], "doors": []}
+        model = {"source_house_id": session["house_id"], "source_training_sessions": [session["session_id"]],
+                 "catalogue": session["catalogue"], "labels": ["cooking", "relaxing", "reading"],
+                 "presence_requirements": {"cooking": {"Device_Cooking": False},
+                                           "relaxing": {"Device_Entertainment": True}}}
+
+        def table():
+            session["frames"] = [capture_frame({}, runtime, 0, session["catalogue"])]
+            return {row["Activity"]: row for row in csv.DictReader(io.StringIO(sensor_requirements_csv(model, [session])))}
+
+        rows = table()
+        self.assertEqual(rows["cooking"], {"Activity": "cooking", "Routine objects": "", "Routine sensors": "",
+                                          "sm1": "on", "sm2": "independent",
+                                          "pir1": "independent", "pir_tv": "independent", "Notes": ""})
+        self.assertEqual(rows["relaxing"], {"Activity": "relaxing", "Routine objects": "", "Routine sensors": "",
+                                           "sm1": "independent", "sm2": "on",
+                                           "pir1": "independent", "pir_tv": "on", "Notes": ""})
+        self.assertEqual(rows["reading"]["sm2"], "")
+        runtime["sensors"].pop()
+        self.assertEqual(table()["relaxing"]["pir1"], "off")
+
+    def test_sensor_csv_reports_objects_and_signals_for_activities_without_fixed_conditions(self):
+        from har.catalogue import default_catalogue
+        from har.routines import generate_session
+        from har.sensor_requirements import sensor_requirements_csv
+        from models import Fixture
+
+        model = {"source_house_id": "routine-house", "catalogue": default_catalogue(),
+                 "labels": ["eating", "laundry"]}
+        runtime = {"har_config": {"house_id": "routine-house", "house_label": "Routine house", "model_id": None},
+                   "devices": [Fixture("dining-chair", 50, 50, "Chair"), Fixture("sofa", 60, 50, "Sofa"),
+                               Device("washer", 100, 100, "Washing_Machine", 440, 0, 0, 440)],
+                   "sensors": [Sensor("chair-load", 50, 50, "Weight", 0, 1, 1, 0, associated_device="dining-chair"),
+                               Sensor("sofa-load", 60, 50, "Weight", 0, 1, 1, 0, associated_device="sofa"),
+                               Sensor("washer-meter", 100, 100, "Smart Meter", 0, 440, 1, 0, associated_device="washer")],
+                   "walls": [], "doors": []}
+        plan = {"schema_version": 1, "name": "Chair and washer", "periods": [
+            {"start": "00:00", "end": "00:05", "mode": "use", "labels": ["eating"],
+             "category": "Device_Seating", "device_type": "Chair"},
+            {"start": "00:05", "end": "00:10", "mode": "start_cycle", "labels": ["laundry"],
+             "category": "Device_Cleaning", "device_type": "Washing_Machine", "cycle_minutes": 90},
+        ]}
+        session = generate_session(plan, runtime, model["catalogue"], sample_seconds=300, stop_seconds=600)
+        model["source_training_sessions"] = [session["session_id"]]
+        rows = {row["Activity"]: row for row in csv.DictReader(io.StringIO(sensor_requirements_csv(model, [session])))}
+        self.assertEqual((rows["eating"]["Routine objects"], rows["eating"]["Routine sensors"]),
+                         ("dining-chair", "chair-load"))
+        self.assertEqual((rows["laundry"]["Routine objects"], rows["laundry"]["Routine sensors"]),
+                         ("washer (cycle start)", "washer-meter"))
+        self.assertEqual(rows["laundry"]["washer-meter"], "")
 
     def test_metadata_cache_reuses_unchanged_files_and_detects_replacements_and_removals(self):
         session = self.session()

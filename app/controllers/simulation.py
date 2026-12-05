@@ -122,8 +122,7 @@ def start_sim(ctx: AppContext):
         ctx.har_config = {}
     runtime_sources["har_config"] = ctx.har_config
     s_sensors = runtime_sources["sensors"]
-    # Device ON/OFF states are observations too; a category by itself still
-    # cannot recognize an activity without a trained model.
+    # Manual operation also supports scenes without instruments.
     if not s_sensors and not runtime_sources.get("devices"):
         messagebox.showwarning("Error", "Add a device or sensor before starting the simulation.")
         return

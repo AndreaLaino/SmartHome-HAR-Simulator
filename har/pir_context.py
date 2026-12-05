@@ -9,35 +9,50 @@ def _finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def room_index(rooms, x, y):
+    from room_recognition import point_in_polygon
+
+    if not _finite(x) or not _finite(y):
+        return None
+    for index, room in enumerate(rooms):
+        polygon = room.get("polygon", []) if isinstance(room, dict) else room.polygon
+        if point_in_polygon(x, y, polygon):
+            return index
+    return None
+
+
+def pir_covers(runtime, sensor, x, y):
+    from utils import PIR_MAX_DISTANCE, PIR_FOV_ANGLE, is_path_blocked_by_walls, is_within_fov
+
+    return (is_within_fov(sensor, x, y, PIR_MAX_DISTANCE, PIR_FOV_ANGLE)
+            and not is_path_blocked_by_walls(sensor.x, sensor.y, x, y,
+                                             runtime.get("walls") or (), runtime.get("doors") or ()))
+
+
 def capture_context(sensors, objects, runtime):
-    """Record categories of object centres visible inside each PIR's actual FOV.
+    """Record which object centres and categories each PIR covers.
 
     None means unknown geometry; [] means a known field covering no classified
     objects. Persist the relation so later scene changes cannot rewrite training.
     """
-    from utils import PIR_MAX_DISTANCE, PIR_FOV_ANGLE, is_within_fov, is_path_blocked_by_walls
+    from utils import PIR_MAX_DISTANCE, PIR_FOV_ANGLE
 
-    coverage = {}
+    coverage, covered_objects = {}, {}
     objects_known = all(not obj["categories"] or all(_finite(obj.get(field)) for field in ("x", "y"))
                         for obj in objects)
     for sensor in sensors:
         if str(sensor.type).upper() != "PIR":
             continue
         coverage[sensor.name] = None
+        covered_objects[sensor.name] = None
         if (not objects_known or runtime.get("walls") is None or runtime.get("doors") is None
                 or not all(_finite(getattr(sensor, field, None)) for field in ("x", "y", "direction"))):
             continue
-        categories = set()
-        for obj in objects:
-            if (not obj["categories"]
-                    or not is_within_fov(sensor, obj["x"], obj["y"], PIR_MAX_DISTANCE, PIR_FOV_ANGLE)):
-                continue
-            if not is_path_blocked_by_walls(sensor.x, sensor.y, obj["x"], obj["y"],
-                                            runtime["walls"], runtime["doors"]):
-                categories.update(obj["categories"])
-        coverage[sensor.name] = sorted(categories)
+        covered = [obj for obj in objects if obj["categories"] and pir_covers(runtime, sensor, obj["x"], obj["y"])]
+        coverage[sensor.name] = sorted({category for obj in covered for category in obj["categories"]})
+        covered_objects[sensor.name] = sorted({obj["name"] for obj in covered})
     return {"schema_version": 1, "max_distance": PIR_MAX_DISTANCE, "fov_angle": PIR_FOV_ANGLE,
-            "coverage": coverage}
+            "coverage": coverage, "covered_objects": covered_objects}
 
 
 def validate_context(frame, catalogue, *, allow_extra_categories=False):
@@ -55,6 +70,14 @@ def validate_context(frame, catalogue, *, allow_extra_categories=False):
     identifiers = {sensor["name"] for sensor in frame["sensors"] if str(sensor["type"]).upper() == "PIR"}
     if not isinstance(coverage, dict) or set(coverage) != identifiers:
         raise ValueError("PIR context must identify each recorded PIR exactly once.")
+    if "covered_objects" in context:
+        objects = context["covered_objects"]
+        names = {obj["name"] for obj in frame["devices"]}
+        if not isinstance(objects, dict) or set(objects) != identifiers or any(
+                covered is not None and (not isinstance(covered, list)
+                    or any(not isinstance(name, str) or name not in names for name in covered))
+                for covered in objects.values()):
+            raise ValueError("PIR object coverage must refer to recorded objects and PIRs.")
     available = {category_name(name, "device", catalogue) for obj in frame["devices"]
                  for name in (obj.get("categories") or [])}
     for categories in coverage.values():

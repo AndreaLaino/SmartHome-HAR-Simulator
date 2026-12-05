@@ -16,7 +16,10 @@ import random
 from uuid import uuid4
 
 from har import storage
-from har.catalogue import categories_for, validate_categories
+from har.catalogue import categories_for, category_name, validate_categories
+from har.features import METERED_USE_POLICY
+from har.pir_context import pir_covers, room_index
+from har.presence_policy import period_metered_requirement
 from har.runtime import capture_frame
 from har.temporal import DAY_SECONDS, TimeConstraintError, clock_seconds, habit_context_labels, strict_windows
 from har.temperature import THERMAL_SCHEMA_VERSION, ThermalSimulation
@@ -27,6 +30,10 @@ MODES = ("use", "start_cycle", "outside", "idle", "unknown")
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 SOURCE_RUN_COUNT = 9
 CONTROL_SECONDS = 15 * 60
+
+
+class PresencePlanError(ValueError):
+    """The planned presence observation is incompatible with the active house."""
 
 
 def _validated_plan_header(plan):
@@ -53,7 +60,9 @@ def validate_plan(plan, catalogue):
     previous_end = 0
     for index, period in enumerate(result["periods"], 1):
         if (not isinstance(period, dict)
-                or set(period) - {"start", "end", "labels", "mode", "category", "device_type", "cycle_minutes", "time_policy"}):
+                or set(period) - {"start", "end", "labels", "mode", "category", "device_type",
+                                  "cycle_minutes", "time_policy", "require_device_on", "require_presence",
+                                  "presence_sensor", "presence_at"}):
             raise ValueError(f"Period {index}: invalid fields.")
         start, end = clock_seconds(period.get("start")), clock_seconds(period.get("end"), end=True)
         if not previous_end <= start < end:
@@ -100,6 +109,34 @@ def validate_plan(plan, catalogue):
         period.setdefault("time_policy", "flexible")
         if period["time_policy"] not in ("flexible", "strict"):
             raise ValueError(f"Period {index}: time_policy must be flexible or strict.")
+        device_on = period.get("require_device_on")
+        if device_on is not None and type(device_on) is not bool:
+            raise PresencePlanError(f"Period {index}: require_device_on must be true, false or null.")
+        if device_on is True and (period["mode"] != "use" or not period["labels"]):
+            raise PresencePlanError(f"Period {index}: require_device_on applies to labelled appliance use.")
+        required = period.get("require_presence")
+        if required is None:
+            period.pop("require_presence", None)
+        elif type(required) is not bool or period["mode"] != "use" or not period["labels"]:
+            raise ValueError(f"Period {index}: require_presence must be true or false for labelled appliance use.")
+        if "require_device_on" in period and device_on is not True:
+            if required is True:
+                raise PresencePlanError(f"Period {index}: enable require_device_on to require presence at a powered appliance.")
+            period.pop("require_presence", None)
+            required = None
+        presence_sensor = period.get("presence_sensor")
+        if presence_sensor is None and required is not True:
+            period.pop("presence_sensor", None)
+        elif presence_sensor is not None and (required is not True
+                or not isinstance(presence_sensor, str) or not presence_sensor.strip()):
+            raise PresencePlanError(f"Period {index}: select a PIR for appliance use with require_presence enabled.")
+        presence_at = period.get("presence_at")
+        if presence_at is None:
+            period.pop("presence_at", None)
+        elif required is not True or not isinstance(presence_at, str) or not presence_at.strip():
+            raise PresencePlanError(f"Period {index}: presence_at needs a fixture type and require_presence enabled.")
+        else:
+            period["presence_at"] = presence_at.strip()
     constraints = strict_windows(result["periods"])
     for period in result["periods"]:
         for label in period["labels"] or []:
@@ -115,11 +152,78 @@ def available_objects(runtime, catalogue):
             for obj in runtime.get("devices", [])]
 
 
+def metered_device_names(runtime):
+    from lighting import SMART_LIGHT
+
+    linked = {sensor.associated_device for sensor in runtime.get("sensors", [])
+              if sensor.type in {"Smart Meter", "Smartmeter"}}
+    return {obj.name for obj in runtime.get("devices", [])
+            if not is_fixture(obj) and (obj.name in linked or obj.type == SMART_LIGHT)}
+
+
+def _object_position(obj):
+    point = (getattr(obj, "x", None), getattr(obj, "y", None))
+    if all(isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) for value in point):
+        return point
+    return None
+
+
+def pir_at_object(runtime, obj):
+    """Return the configured PIR that would detect a person at the object's position."""
+    from utils import find_closest_sensor_within_fov, PIR_FOV_ANGLE, PIR_MAX_DISTANCE
+
+    point = _object_position(obj)
+    if point is None:
+        return None
+    pirs = [sensor for sensor in runtime.get("sensors", []) if sensor.type == "PIR" and sensor.direction is not None]
+    return find_closest_sensor_within_fov(point, pirs, runtime.get("walls", []), runtime.get("doors", []),
+                                          PIR_MAX_DISTANCE, PIR_FOV_ANGLE)
+
+
+def presence_place(period, appliance, runtime):
+    """Resolve where the person is during use, separately from the appliance."""
+    point = _object_position(appliance)
+    if point is None or "presence_at" not in period:
+        return appliance
+    rooms = runtime.get("rooms", [])
+    room = room_index(rooms, *point)
+    planned_pir = period.get("presence_sensor")
+    return next((obj for obj in runtime.get("devices", []) if is_fixture(obj)
+                 and obj.type.casefold() == period["presence_at"].casefold()
+                 and _object_position(obj) is not None and room_index(rooms, obj.x, obj.y) == room
+                 and (planned_pir is None or getattr(pir_at_object(runtime, obj), "name", None) == planned_pir)), None)
+
+
+def matches_routine_object(period, obj, catalogue):
+    object_type = obj.get("type") if isinstance(obj, dict) else obj.type
+    category = category_name(period.get("category"), "device", catalogue)
+    return (category is not None and category in categories_for(obj, "device", catalogue)
+            and period.get("device_type") in (None, object_type)
+            and ((period["mode"] != "start_cycle" and period_metered_requirement(period) is None)
+                 or not is_fixture(obj)))
+
+
 def _candidates(period, runtime, catalogue):
-    return [obj for obj in runtime.get("devices", [])
-            if period["category"] in categories_for(obj, "device", catalogue)
-            and (period.get("device_type") is None or obj.type == period["device_type"])
-            and (period["mode"] != "start_cycle" or not is_fixture(obj))]
+    choices = [obj for obj in runtime.get("devices", []) if matches_routine_object(period, obj, catalogue)]
+    if choices and period.get("require_device_on") is True:
+        metered = metered_device_names(runtime)
+        choices = [obj for obj in choices if obj.name in metered]
+        if not choices:
+            raise PresencePlanError("A required appliance needs a linked Smart Meter to measure whether it is on.")
+    if choices and "presence_at" in period:
+        compatible = [obj for obj in choices if presence_place(period, obj, runtime) is not None]
+        if not compatible:
+            raise PresencePlanError(f"Choose a compatible {period['presence_at']} and PIR in the appliance's area.")
+        return compatible
+    if "presence_sensor" not in period or not choices:
+        return choices
+    planned = period["presence_sensor"]
+    eligible = [obj for obj in choices if getattr(pir_at_object(runtime, obj), "name", None) == planned]
+    if not eligible:
+        if planned is None:
+            raise PresencePlanError("Select the PIR that detects the chosen appliance in this house.")
+        raise PresencePlanError(f"PIR {planned} cannot detect presence at a compatible appliance in this house.")
+    return eligible
 
 
 def resolve_plan(plan, runtime, catalogue, *, seed=42):
@@ -130,15 +234,16 @@ def resolve_plan(plan, runtime, catalogue, *, seed=42):
     for index, period in enumerate(plan["periods"], 1):
         obj = None
         if period["mode"] in {"use", "start_cycle"}:
-            choices = _candidates(period, runtime, catalogue)
+            try:
+                choices = _candidates(period, runtime, catalogue)
+            except PresencePlanError as error:
+                raise PresencePlanError(f"Period {index}: {error}") from None
             if not choices:
                 raise ValueError(f"Period {index}: no compatible {period['category']} object"
                                  + (f" of type {period['device_type']}" if period["device_type"] else "")
                                  + " in this house. Edit the plan or use unknown.")
             obj = rng.choice(choices)
-            if not all(not isinstance(getattr(obj, key, None), bool)
-                       and isinstance(getattr(obj, key, None), (int, float))
-                       and math.isfinite(getattr(obj, key)) for key in ("x", "y")):
+            if _object_position(obj) is None:
                 raise ValueError(f"Period {index}: the selected object has no valid position.")
         resolved.append((period, obj))
     return plan, resolved
@@ -199,10 +304,25 @@ def _vary_plan(plan, rng):
     return varied
 
 
-def _source_episodes(plan, rng, runtime, catalogue):
+def _pir_control_positions(runtime):
+    from utils import find_closest_sensor_within_fov, PIR_FOV_ANGLE, PIR_MAX_DISTANCE
+
+    pirs = [sensor for sensor in runtime.get("sensors", [])
+            if sensor.type == "PIR" and sensor.direction is not None]
+    for sensor in pirs:
+        direction = math.radians(sensor.direction)
+        position = [sensor.x + math.cos(direction), sensor.y + math.sin(direction)]
+        if find_closest_sensor_within_fov(position, pirs, runtime.get("walls", []), runtime.get("doors", []),
+                                         PIR_MAX_DISTANCE, PIR_FOV_ANGLE) is sensor:
+            yield sensor, position
+
+
+def _source_episodes(plan, rng, runtime, catalogue, *, metered_use=False, pir_positions=()):
     """Additional controlled intentions, independent of activity-name spelling."""
     actions = [(index, period) for index, period in enumerate(plan["periods"])
                if period["mode"] in {"use", "start_cycle"}]
+    metered = metered_device_names(runtime)
+    weighted = {sensor.associated_device for sensor in runtime.get("sensors", []) if sensor.type == "Weight"}
 
     def place(period, start):
         duration = (clock_seconds(period["end"], end=True) - clock_seconds(period["start"])) // 60
@@ -212,29 +332,63 @@ def _source_episodes(plan, rng, runtime, catalogue):
         shifted["end"] = f"{stop // 60:02d}:{stop % 60:02d}"
         return shifted, stop
 
-    def finish(periods, stop, kind, indices):
+    def finish(periods, stop, kind, indices, control_position=None):
         end = min(1440, stop + CONTROL_SECONDS // 60)
         if stop < end:
             periods.append({"start": f"{stop // 60:02d}:{stop % 60:02d}",
                             "end": f"{end // 60:02d}:{end % 60:02d}",
                             "mode": "outside", "labels": []})
-        return ({"schema_version": 1, "name": "Synthetic source experiment", "periods": periods},
-                {"kind": kind, "period_indices": indices}, end * 60)
+        metadata = {"kind": kind, "period_indices": indices}
+        if control_position is not None:
+            metadata["control_position"] = control_position
+        return ({"schema_version": 1, "name": "Synthetic source experiment", "periods": periods}, metadata, end * 60)
 
     for index, period in actions:
         shifted, stop = place(period, 0)
         yield finish([shifted], stop, "isolated-action", [index])
-        # Teach that the same scheduled time can also have no activity.
+        candidates = _candidates(period, runtime, catalogue)
+        powered = [obj for obj in candidates if not is_fixture(obj)]
+        places = [presence_place(period, obj, runtime) for obj in powered]
+        measured = bool(powered) and all(obj.name in metered for obj in powered)
         idle = {"start": "00:00", "end": shifted["end"], "mode": "outside", "labels": []}
-        yield finish([idle], stop, "time-matched-idle", [index])
-        if (period["mode"] == "use" and stop > 1 and
-                any(not is_fixture(obj) for obj in _candidates(period, runtime, catalogue))):
-            # Switch it on without starting a tracked activity, then leave it
-            # running. Appliance power and the clock cannot substitute for a person.
-            start = {**shifted, "end": "00:01", "labels": [], "mode": "start_cycle",
-                     "cycle_minutes": stop, "time_policy": "flexible"}
-            absent = {"start": "00:01", "end": shifted["end"], "mode": "outside", "labels": []}
-            yield finish([start, absent], stop, "time-matched-unattended", [index])
+        idle_position = None
+        if (pir_positions or "presence_at" in period) and measured and period["mode"] == "use" and len(powered) == len(candidates) and all(
+                "Device_FoodStorage" not in categories_for(obj, "device", catalogue) for obj in powered):
+            # Same position as an attended use, with the appliance switched off.
+            obj = rng.choice(places)
+            idle["mode"] = "idle"
+            idle_position = [obj.x, obj.y]
+        yield finish([idle], stop, "time-matched-idle", [index], idle_position)
+        if period["mode"] != "use" or not powered:
+            continue
+        running = {**shifted, "labels": [], "mode": "start_cycle", "cycle_minutes": stop, "time_policy": "flexible"}
+        required = period_metered_requirement(shifted)
+        running.pop("require_device_on", None)
+        running.pop("require_presence", None)
+        running.pop("presence_sensor", None)
+        running.pop("presence_at", None)
+        if metered_use and measured:
+            away = next((position for sensor, position in pir_positions
+                         if not any(pir_covers(runtime, sensor, obj.x, obj.y) for obj in places)), None)
+            if required is False:
+                if away is not None:
+                    # The routine explicitly treats appliance operation as the activity.
+                    running["labels"] = shifted["labels"]
+                    yield finish([running], stop, "time-matched-power", [index], away)
+                continue
+            covering = required is True and stop > 1 and all(
+                obj.name in weighted or any(pir_covers(runtime, sensor, obj.x, obj.y) for sensor, _ in pir_positions)
+                for obj in places)
+            if away is not None and (not covering or rng.randrange(2)):
+                yield finish([running], stop, "time-matched-unattended", [index], away)
+                continue
+            if not covering:
+                continue
+        elif metered_use or stop <= 1:
+            continue
+        running["end"] = "00:01"
+        absent = {"start": "00:01", "end": shifted["end"], "mode": "outside", "labels": []}
+        yield finish([running, absent], stop, "time-matched-unattended", [index])
 
     constraints = strict_windows(plan["periods"])
     cycles = [(index, period) for index, period in actions
@@ -261,7 +415,7 @@ def _source_episodes(plan, rng, runtime, catalogue):
         yield finish(periods, end, "preceding-cycle", [first_index, second_index])
 
 
-def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_seconds=60):
+def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_seconds=60, metered_use=False):
     """Generate source days plus isolated actions and varied preceding cycles.
 
     Controlled episodes include cold starts and varied absence lead-ins. Labels
@@ -270,13 +424,16 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
     No LLM or live sensors run here.
     """
     plan, _ = resolve_plan(plan, runtime, catalogue, seed=seed)
+    metered_use = metered_use or any(period_metered_requirement(period) is not None for period in plan["periods"])
     if not any(period["labels"] for period in plan["periods"]):
         raise ValueError("The routine needs at least one labelled activity to generate a model.")
     control = generate_session({
         "schema_version": 1, "name": "Synthetic absence control", "periods": [
             {"start": "00:00", "end": "00:15", "mode": "outside", "labels": []}],
-    }, runtime, catalogue, seed=seed, sample_seconds=sample_seconds, stop_seconds=CONTROL_SECONDS)
+    }, runtime, catalogue, seed=seed, sample_seconds=sample_seconds, stop_seconds=CONTROL_SECONDS,
+        metered_use=metered_use)
     control_frames = [frame for frame in control["frames"] if frame["time_seconds"] < CONTROL_SECONDS]
+    pir_positions = tuple(_pir_control_positions(runtime)) if metered_use else ()
     rng, traces, accepted = random.Random(seed), set(), 0
     # Stratify the controlled experiments over the whole clock, independently
     # of attendance lead-ins and the RNG selecting physical scene variations.
@@ -291,6 +448,7 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
         run_seed = seed if attempt == 0 else rng.randrange(2**32)
         try:
             session = generate_session(varied, runtime, catalogue, seed=run_seed, sample_seconds=sample_seconds,
+                                       metered_use=metered_use,
                                        _temperature_warmup_seconds=CONTROL_SECONDS)
         except ValueError as error:
             # Timing/device choices can conflict with a still-running cycle.
@@ -311,7 +469,8 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
         clock_anchors = {}
         constraints = strict_windows(plan["periods"])
         for episode_index, (episode_plan, metadata, stop) in enumerate(
-                _source_episodes(session["generator"]["plan"], episode_rng, runtime, catalogue)):
+                _source_episodes(session["generator"]["plan"], episode_rng, runtime, catalogue,
+                                 metered_use=metered_use, pir_positions=pir_positions)):
             episode_seed = episode_rng.randrange(2**32)
             # Match the independently sampled absence prefix's thermal age.
             # Other observations retain their existing warm/cold history.
@@ -319,6 +478,8 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
             try:
                 episode = generate_session(episode_plan, runtime, catalogue, seed=episode_seed,
                                            sample_seconds=sample_seconds, stop_seconds=stop,
+                                           metered_use=metered_use,
+                                           _control_position=metadata.get("control_position"),
                                            _temperature_warmup_seconds=lead)
             except ValueError as error:
                 # Two intended cycles can resolve to the same appliance. Do
@@ -327,7 +488,7 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
                     raise
                 skipped.append({**metadata, "reason": str(error)})
                 continue
-            if metadata["kind"] == "time-matched-unattended":
+            if metadata["kind"] == "time-matched-unattended" and "control_position" not in metadata:
                 # Start the observation after the person has left. The switch-on
                 # prelude is not a negative example of an attended activity.
                 episode["frames"] = [frame for frame in episode["frames"] if frame["time_seconds"] >= 60]
@@ -392,7 +553,7 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
 
 
 def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, partition="source", stop_seconds=86400,
-                     _temperature_warmup_seconds=0):
+                     metered_use=False, _control_position=None, _temperature_warmup_seconds=0):
     """Sample an isolated virtual scene, retaining unknown intervals as unknown.
 
     Occupancy jumps between selected object centres; there is no animated route.
@@ -438,6 +599,10 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
                      "periods": [{key: value for key, value in period.items() if key != "labels"}
                                  for period in plan["periods"]],
                      "seed": seed, "sample_seconds": sample_seconds}
+    if metered_use:
+        identity_data["appliance_use_policy"] = METERED_USE_POLICY
+    if _control_position is not None:
+        identity_data["control_position"] = _control_position
     if thermal_metadata is not None:
         identity_data["temperature_simulation"] = thermal_metadata
     if stop_seconds != 86400:
@@ -451,6 +616,8 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
     rng = random.Random(seed)
     epoch = datetime(2000, 1, 1)
     periods = [(clock_seconds(p["start"]), clock_seconds(p["end"], end=True), p, obj) for p, obj in resolved]
+    positions = {id(period): _object_position(presence_place(period, obj, scene))
+                 for period, obj in resolved if obj is not None}
     times = sorted(set(range(0, stop_seconds + 1, sample_seconds)) | {0, stop_seconds}
                    | {time for start, end, _, _ in periods for time in (start, end) if time <= stop_seconds})
     cycles = []
@@ -468,18 +635,25 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
     times = sorted(set(times) | {stop for _start, stop, _obj in cycles if stop <= stop_seconds})
     frames = []
     devices = {obj.name: obj for obj in scene["devices"]}
+    pirs = [s for s in scene["sensors"] if s.type == "PIR" and s.direction is not None]
+    pirs_by_name = {s.name: s for s in pirs}
     for seconds in times:
         # Integrate the previous interval before applying this instant's new
         # appliance states. Switching on cannot warm an earlier observation.
         temperatures = thermal.advance(_temperature_warmup_seconds + seconds) if thermal is not None else {}
         current = next(((p, obj) for start, end, p, obj in periods if start <= seconds < end), (None, None))
         period, selected = current
-        position = (selected.x, selected.y) if selected is not None else None
+        position = positions.get(id(period))
+        if _control_position is not None and period is not None and period["mode"] in {"idle", "start_cycle"}:
+            position = _control_position
         outside = period is not None and period["mode"] == "outside"
-        pirs = [s for s in scene["sensors"] if s.type == "PIR" and s.direction is not None]
-        active_pir = (find_closest_sensor_within_fov(position, pirs, scene.get("walls", []),
-                                                    scene.get("doors", []), PIR_MAX_DISTANCE, PIR_FOV_ANGLE)
-                      if position is not None else None)
+        if period is not None and "presence_sensor" in period and (period["presence_sensor"] is not None
+                                                                  or "presence_at" not in period):
+            active_pir = pirs_by_name.get(period["presence_sensor"])
+        else:
+            active_pir = (find_closest_sensor_within_fov(position, pirs, scene.get("walls", []),
+                                                        scene.get("doors", []), PIR_MAX_DISTANCE, PIR_FOV_ANGLE)
+                          if position is not None else None)
         power = {}
         for obj in scene["devices"]:
             if is_fixture(obj):
@@ -534,6 +708,8 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
         "catalogue": deepcopy(catalogue), "frames": frames,
         "generator": {"kind": "daily-routine", "version": 1, "seed": seed, "sample_seconds": sample_seconds,
                       "stop_seconds": stop_seconds,
+                      **({"appliance_use_policy": METERED_USE_POLICY} if metered_use else {}),
+                      **({"control_position": _control_position} if _control_position is not None else {}),
                       **({"temperature_simulation": thermal_metadata} if thermal_metadata is not None else {}),
                       "plan": plan, "limits": ["Instant moves between object centres; fixed walls and doors.",
                                               "Predefined/rated appliance loads with seeded 2% variability.",

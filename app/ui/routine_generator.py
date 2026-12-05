@@ -16,6 +16,7 @@ from app.io.safe_dialog import ask_open_file, ask_save_file
 from app.ui.theme import apply_theme_tree
 from har import storage
 from har.catalogue import load_catalogue
+from har.presence_policy import period_metered_requirement
 from har.routines import (
     DEFAULT_MODEL, SOURCE_RUN_COUNT, example_plan, generate_session, generate_source_sessions,
     resolve_plan,
@@ -88,7 +89,8 @@ class RoutineGeneratorWindow:
         ttk.Label(settings, text="API key (not saved)").grid(row=0, column=2, padx=8)
         self.key_entry = ttk.Entry(settings, textvariable=self.api_key, show="*")
         self.key_entry.grid(row=0, column=3, sticky="ew")
-        ttk.Label(settings, text="Only “Propose with Gemini” sends the description and object types/categories to Google.",
+        ttk.Label(settings, text="“Propose with Gemini” sends the description, object types/categories, "
+                  "anonymized room associations, and sensor coverage to Google.",
                   wraplength=850).grid(row=1, column=0, columnspan=4, sticky="w", pady=(4, 0))
         self.allow_new_activities = tk.BooleanVar(value=True)
         self.new_activity_option = ttk.Checkbutton(settings, text="Allow new activities (English)",
@@ -107,10 +109,11 @@ class RoutineGeneratorWindow:
         self.preview_note.insert("1.0", "Open Preview to review object assignments and assumptions.")
         self.preview_note.configure(state="disabled")
         self.preview_note.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 8))
-        self.preview = ttk.Treeview(preview, columns=("time", "labels", "object", "mode", "time_policy"), show="headings")
+        columns = ("time", "labels", "object", "mode", "time_policy", "presence")
+        self.preview = ttk.Treeview(preview, columns=columns, show="headings")
         for key, title, width in (("time", "Time", 130), ("labels", "True activities", 200),
                              ("object", "Object in this house", 250), ("mode", "Action", 120),
-                             ("time_policy", "Time restriction", 135)):
+                             ("time_policy", "Time restriction", 135), ("presence", "Presence", 150)):
             self.preview.heading(key, text=title)
             self.preview.column(key, width=width, minwidth=75)
         self.preview.grid(row=1, column=0, sticky="nsew")
@@ -302,9 +305,21 @@ class RoutineGeneratorWindow:
             action = period["mode"]
             if action == "start_cycle":
                 action += f" ({period['cycle_minutes']:g} min)"
+            presence = {True: "Require presence", False: "Power only", None: "—"}[period_metered_requirement(period)]
+            if period.get("require_device_on") is False:
+                presence = "Learned"
+            if period.get("presence_at") is not None:
+                presence = f"At {period['presence_at']}"
+                if period.get("presence_sensor") is not None:
+                    presence += f" ({period['presence_sensor']})"
+            elif period.get("presence_sensor") is not None:
+                presence += f" ({period['presence_sensor']})"
+            elif "presence_sensor" in period:
+                presence = "No covering PIR"
             self.preview.insert("", "end", values=(f"{period['start']}–{period['end']}", labels,
                                                    obj.name if obj is not None else "—", action,
-                                                   "Only these hours" if period["time_policy"] == "strict" else "Flexible habit"))
+                                                   "Only these hours" if period["time_policy"] == "strict" else "Flexible habit",
+                                                   presence))
         assumptions = "\n".join(plan["assumptions"]) or "No additional assumptions."
         if new_names:
             assumptions += "\nNew activities to register when examples are saved: " + ", ".join(new_names)
@@ -399,7 +414,8 @@ class RoutineGeneratorWindow:
             # The archive is only an identity/name index here. Expand a previous
             # recording only if this exact simulation needs to be reused.
             sessions = {item["session_id"]: item for item in storage.list_session_metadata()}
-            generated = (generate_source_sessions(plan, scene, catalogue, seed=seed, sample_seconds=sample)
+            generated = (generate_source_sessions(plan, scene, catalogue, seed=seed, sample_seconds=sample,
+                                                  metered_use=True)
                          if train_after else
                          [generate_session(plan, scene, catalogue, seed=seed,
                                            sample_seconds=sample, partition=partition)])
@@ -423,7 +439,7 @@ class RoutineGeneratorWindow:
                         raise ValueError("This simulation was already saved with different labels or observations. "
                                          "Use a different routine/seed for an independent source run.")
                     session = previous
-                    path = storage.DATA_DIR / "sessions" / f"{session['session_id']}.json"
+                    path = storage.session_path(session["session_id"])
                     reused += 1
                 else:
                     if cancelled.is_set():
@@ -499,6 +515,7 @@ class RoutineGeneratorWindow:
 
         def job():
             from har.learning import train_comparison, evaluate_model
+            from har.sensor_requirements import sensor_requirements_csv
 
             self._report_progress(20)
             current_sessions = _load_training_archive(house_id, selected_sources)
@@ -516,7 +533,8 @@ class RoutineGeneratorWindow:
             model["source_house_label"] = source_label
             model["display_name"] = chosen_name
             self._report_progress(80)
-            storage.save_model(model)
+            model_path = storage.save_model(model, group_by_house=True,
+                                            sensor_csv=sensor_requirements_csv(model, training_sessions))
             self._report_progress(85)
             report = evaluate_model(model, current_sessions, _encoding_cache=encoding_cache)
             path = storage.DATA_DIR / "reports" / f"{model['model_id']}_evaluation.json"
@@ -526,17 +544,17 @@ class RoutineGeneratorWindow:
             if export_trees:
                 from har.tree_export import export_tree_images
                 try:
-                    export_tree_images(model, storage.DATA_DIR / "models", cancelled=self._cancelled,
+                    export_tree_images(model, model_path.parent, cancelled=self._cancelled,
                                        progress=lambda done, total: self._report_progress(90 + 9 * done / total))
                 except Exception as error:
                     export_error = str(error)
             self._report_progress(99)
-            return model, export_error
+            return model, storage.sensor_csv_path(model_path), export_error
 
         def trained(result):
             if self._closed:
                 return
-            model, export_error = result
+            model, csv_path, export_error = result
             if self.ctx.har_config.get("house_id") != house_id:
                 self.status.set("Model saved for the previous house; activate it manually in the desired house.")
                 self._finish_loading(restore=True)
@@ -559,7 +577,7 @@ class RoutineGeneratorWindow:
             self.progress.set(100)
             self.status.set(f"{model['display_name']} activated. Move/interact on the map; "
                             "RF and Gradient Boosting recognize activities from the sensor readings. "
-                            "Save the house to retain the model selection.")
+                            f"Save the house to retain the model selection. Sensor requirements CSV: {csv_path}")
             if export_error:
                 self.status.set(self.status.get() + f" Tree export incomplete: {export_error}. Model and report were saved.")
             self._finish_loading(restore=bool(export_error))

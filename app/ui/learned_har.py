@@ -733,6 +733,7 @@ class LearnedHARWindow:
 
         def job():
             from har.learning import train_comparison, evaluate_model
+            from har.sensor_requirements import sensor_requirements_csv
             sessions = storage.list_sessions()
             validate_model_name(chosen_name, model_display_names(storage.list_models(), sessions).values())
             training_sessions = sessions
@@ -746,7 +747,7 @@ class LearnedHARWindow:
                                      on_diagnostics=self._report_input_diagnostics)
             model["source_house_label"] = source_label
             model["display_name"] = chosen_name
-            storage.save_model(model)
+            model_path = storage.save_model(model, sensor_csv=sensor_requirements_csv(model, training_sessions))
             report = evaluate_model(model, sessions)
             path = storage.DATA_DIR / "reports" / f"{model['model_id']}_evaluation.json"
             storage.atomic_json(path, report)
@@ -760,10 +761,10 @@ class LearnedHARWindow:
                 except Exception as error:
                     # Export is optional: keep a successfully saved model/report usable.
                     export_error = str(error)
-            return model, report, path, sessions, storage.list_models(), export_path, export_error
+            return model, report, path, storage.sensor_csv_path(model_path), sessions, storage.list_models(), export_path, export_error
 
         def success(result):
-            model, report, path, sessions, models, export_path, export_error = result
+            model, report, path, csv_path, sessions, models, export_path, export_error = result
             self.refresh_data(sessions=sessions, models=models)
             for choice, model_id in self.model_choices.items():
                 if model_id == model["model_id"]:
@@ -784,7 +785,7 @@ class LearnedHARWindow:
                 prefix += "Source validation (model comparison):\n" + format_evaluation(validation_report) + "\n\n"
             if source_report:
                 prefix += "Source hold-out:\n" + format_evaluation(source_report) + "\n\nTarget evaluation:\n"
-            suffix = f"\n\nReport: {path}"
+            suffix = f"\n\nReport: {path}\nSensor requirements CSV: {csv_path}"
             if export_path is not None:
                 suffix += f"\nAll tree images and index: {export_path}"
             if export_error:

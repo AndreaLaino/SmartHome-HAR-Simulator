@@ -69,6 +69,24 @@ Activity recognition now uses the trained model exclusively. The old appliance-n
 meal-time and entry/exit rules have been removed from `activity.py`; it manages
 model predictions, activity intervals and polling.
 
+Recordings are saved in house folders under `har_data/sessions/`. Models from
+**Generate daily routine** and their optional tree images use house folders
+under `har_data/models/`. A short house name and its stable identifier identify
+each folder. Existing flat archives are also readable by session or model ID.
+Each new trained model has a `*_sensor_requirements.csv` beside its JSON file.
+The CSV lists its activities and the sensor names from its source training
+layouts. **Routine objects** and **Routine sensors** report the objects in the
+saved training routine and their linked or covering sensors. A cycle start
+lists the machine and its Smart Meter. A seated activity can list the chair
+and its Weight sensor. These associations provide context for the conditions.
+`on` and `off` are required readings for the condition in that row.
+For a Smart Meter, they mean positive watts and zero watts, respectively.
+`independent` means that condition accepts either reading. Repeated activities
+list alternative conditions. A blank cell indicates an undeclared sensor
+condition or a sensor absent from that source layout. The table describes
+sensor requirements, and activity recognition still uses the trained classifiers
+and any configured time windows.
+
 Open **Training > Learned activity recognition…** to assign shared object
 categories, record observations with human activity labels, and compare Random
 Forest with Gradient Boosting on a source house. Both train one binary classifier
@@ -130,6 +148,12 @@ editable JSON plan; a local virtual generator produces a synthetic HAR session
 for the loaded house. Saved or manually edited JSON routines work without
 credentials. Open **Preview** to validate the routine and review object
 assignments and assumptions; generation also validates before saving any data.
+The Gemini request includes anonymous room associations, meter availability,
+and which PIR can detect someone at each object. Gemini can set `presence_at`
+to the type of fixture the person uses while operating an appliance. For example,
+the TV supplies the power signal while the sofa is the viewing position.
+Gemini can put the PIR covering that position in `presence_sensor`. Preview
+shows the declared location and local PIR name when one was selected.
 Seed 42, one sample per simulated minute, source sessions and automatic training
 are managed internally. Generated sessions use lossless frame deltas to avoid
 repeating unchanged scene data and are expanded when loaded for training.
@@ -146,6 +170,29 @@ assumptions; their gaps remain unlabelled rather than negative training examples
 Valid explicit no-activity periods are preserved. If no supported labelled
 activity remains, model generation cannot proceed. Appliance power alone cannot
 establish that someone performed an activity.
+Automatic routine training, Manual, and Compare houses derive appliance use
+from the same sensor readings, grouped by semantic category. A linked Smart
+Meter supplies the watts and the house map supplies PIR coverage. The default
+appliance-use feature treats presence detected only elsewhere as evidence of
+unattended operation. With no active PIR, the default feature uses measured
+power. Missing wattage leaves use unobserved. Older snapshots that lack
+object-level coverage leave this association unobserved when a PIR is active.
+
+For each labelled electrical `use` period, Gemini chooses the appliance and
+sets `require_device_on` to tell the model whether measured operation is required.
+With `true`, the model checks meter readings for the declared semantic device
+category. With `false`, the classifier learns from observations with no mandatory
+power condition. For required power, `require_presence` specifies whether to
+also require presence. When true, the person's location is the fixture
+specified by `presence_at` in the same room as the appliance, or the appliance
+position when no separate fixture is specified. The model uses a linked Weight
+reading at the fixture when available in the layout, or a PIR covering the
+person's position. With neither sensor at that position, measured power is
+sufficient while no other PIR detects presence. With `false`, the activity's
+classifier uses the linked meter independently of PIR readings. A missing
+required reading leaves the activity uncertain. Regenerate the model after
+editing these settings in the routine JSON.
+
 New routine models also use the **observed simulated clock**. Ordinary routine
 times are flexible habits; only an explicit restriction such as "sleep only
 from 22:00 to 06:00" creates mandatory allowed hours. Gemini marks these periods
@@ -154,15 +201,22 @@ routines. Overnight restrictions use two periods split at midnight. **Preview**
 shows which periods impose limits. Conflicting explicit limits require correction.
 Set **Start hour** in Manual before starting a fresh simulation. Recognition uses
 that displayed time, including midnight rollover, separately from elapsed time.
-The generator adds time-matched inactive and unattended-appliance examples so
-the clock and appliance power alone do not establish a person's activity.
+The generator adds time-matched inactive examples. For metered appliances it
+includes presence near the switched-off appliance and, where a PIR can detect
+presence elsewhere, a powered appliance with the occupant elsewhere.
 Controlled flexible-action experiments are spread over the full day across
-the nine source runs, with matching inactive/unattended controls at those same
-hours. The original day retains the person's habitual times. This gives sensor
-evidence at unfamiliar hours without treating the usual schedule as a hard limit;
-an explicit "only" limit always excludes that activity outside its allowed windows. Missing clocks or
-missing sensor observations remain uncertain. Clock-aware models use feature
-schema 3; models saved with schemas 1 and 2 keep their original behaviour.
+the nine source runs, with matching inactive controls and observable unattended
+controls at those same hours. The original day retains the person's habitual
+times, so evidence from unfamiliar hours can coexist with normal habits. An
+explicit "only" limit excludes that activity outside its allowed windows.
+Missing clocks or missing observations remain uncertain. Clock-aware models
+use feature schema 3, schema 4 with metered appliance-use inputs, schema 5
+with explicit activity presence requirements, or schema 6 with observations
+at a separate fixture. Schema 7 models metered cycle starts using the measured
+power state and time since its change for each planned appliance type. The
+classifier learns the duration of the labelled start from the source examples.
+The rest of the machine's cycle is represented by its running power profile.
+Older models retain their saved feature layout.
 During fitting, three quarters of eligible synthetic training windows receive
 alternative clock times, with their past sensor history and labels preserved.
 Strict actions and their matched controls retain their times. When the routine

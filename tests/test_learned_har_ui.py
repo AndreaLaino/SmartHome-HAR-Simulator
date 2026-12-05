@@ -546,7 +546,9 @@ class LearnedHARWindowTests(unittest.TestCase):
         self.assertRegex(self.ask_name.call_args.kwargs["initial_name"], r"^Source_\[source_h\]_\d{4}-\d{2}-\d{2}_$")
         self.assertIn(model["display_name"], self.ui.model_status.get())
         self.assertEqual(self.ui.model_choices[self.ui.model.get()], model["model_id"])
-        self.assertTrue((storage.DATA_DIR / "models" / f"{model['model_id']}.json").is_file())
+        model_path = storage.DATA_DIR / "models" / f"{model['model_id']}.json"
+        self.assertTrue(model_path.is_file())
+        self.assertTrue(storage.sensor_csv_path(model_path).is_file())
         self.assertTrue(list((storage.DATA_DIR / "reports").glob("*_evaluation.json")))
         dictionary["device_categories"]["Device_Defrosting"] = "Additional appliance capability."
         catalogue.save_catalogue(dictionary)

@@ -53,6 +53,17 @@ class RoutineTests(unittest.TestCase):
     def setUp(self):
         self.catalogue = default_catalogue()
 
+    def test_device_use_only_requires_power_when_the_plan_declares_it(self):
+        from har.presence_policy import activity_requirements
+
+        value = plan()
+        value["periods"] = value["periods"][:1]
+        for required, expected in ((True, {"cooking": {"Device_Cooking": False}}), (False, {})):
+            value["periods"][0]["require_device_on"] = required
+            prepared, resolved = resolve_plan(value, scene(), self.catalogue)
+            self.assertEqual(resolved[0][1].name, "oven")
+            self.assertEqual(activity_requirements([prepared], {"cooking"}), expected)
+
     def test_plan_rejects_bad_clocks_overlaps_unknown_fields_categories_and_cycles(self):
         for change in (
             {"start": "24:00"}, {"end": "25:00"}, {"end": "07:00"},
@@ -430,6 +441,31 @@ class SourceCycleRobustnessTests(unittest.TestCase):
                 with self.subTest(starts=starts, expected=expected, algorithm=algorithm):
                     self.assertEqual(predict_vector(model, vector)["activities"], [expected])
 
+    def test_cycle_start_uses_meter_transition_despite_changing_watts_and_a_missing_sample(self):
+        from har.features import FeatureEncoder
+        from har.learning import predict_vector
+
+        model = self.model
+        self.assertEqual(model["cycle_types_by_activity"], {"alpha": ["washing_machine"], "beta": ["dishwasher"]})
+        encoder = FeatureEncoder(model["catalogue"], window_seconds=model["window_seconds"],
+                                 schema_version=model["feature_schema_version"])
+        frame = deepcopy(self.sessions[0]["frames"][0])
+        for seconds, watts, activities, uncertain in (
+            (0, 0, [], []),
+            (60, 900, ["alpha"], []),
+            (120, 55, ["alpha"], []),
+            (480, None, [], ["alpha"]),
+            (540, 221, ["alpha"], []),
+            (960, 428, [], []),
+        ):
+            with self.subTest(seconds=seconds, watts=watts):
+                frame.update(time_seconds=seconds, clock_seconds=seconds)
+                frame["sensor_states"]["first-meter"] = {"consumption": [] if watts is None else [watts]}
+                frame["sensor_states"]["second-meter"] = {"consumption": [0]}
+                for prediction in predict_vector(model, encoder.update(frame))["comparisons"].values():
+                    self.assertEqual(prediction["activities"], activities)
+                    self.assertEqual(prediction["uncertain_activities"], uncertain)
+
     def test_short_generation_stops_exactly_at_the_requested_time_and_has_a_distinct_identity(self):
         short = generate_session(self.plan, self.runtime, self.catalogue, sample_seconds=120, stop_seconds=253)
         self.assertEqual([frame["time_seconds"] for frame in short["frames"]], [0, 120, 240, 253])
@@ -736,6 +772,44 @@ class GeminiRoutineTests(unittest.TestCase):
             self.assertNotIn("source-house", json.dumps(context))
             self.assertNotIn("sensor_states", context)
             self.assertIn("responseJsonSchema", request["json"]["generationConfig"])
+
+    def test_gemini_plans_the_pir_observation_from_anonymous_coverage(self):
+        runtime = scene()
+        runtime["devices"] = [Device("private-tv", 520, 0, "TV", 120, 0, 0, 120)]
+        runtime["sensors"].append(Sensor("private-meter", 520, 0, "Smart Meter", 0, 150, 1, 0,
+                                         associated_device="private-tv"))
+        catalogue = default_catalogue()
+
+        def propose(*args, **kwargs):
+            context = kwargs["json"]["contents"][0]["parts"][0]["text"]
+            objects = json.loads(context)["available_objects"]
+            self.assertEqual(objects, [{"type": "TV", "categories": ["Device_Entertainment"],
+                                        "metered_power": True, "presence_pir": "PIR_1"}])
+            for name in ("private-tv", "private-meter", "pir-a", "pir-b"):
+                self.assertNotIn(name, context)
+            plan = {"schema_version": 1, "name": "Evening TV", "periods": [{
+                "start": "00:00", "end": "00:05", "mode": "use", "labels": ["relaxing"],
+                "category": "Device_Entertainment", "device_type": "TV", "require_device_on": True,
+                "require_presence": True,
+                "presence_sensor": objects[0]["presence_pir"],
+            }]}
+            response = Mock(status_code=200)
+            response.json.return_value = {"candidates": [{"finishReason": "STOP", "content": {
+                "parts": [{"text": json.dumps(plan)}]}}]}
+            return response
+
+        with patch("har.routine_llm.requests.post", side_effect=propose):
+            result = suggest_plan("A person relaxes by watching TV.", runtime, catalogue, api_key="TEST")
+        period = result["plan"]["periods"][0]
+        self.assertEqual(period["presence_sensor"], "pir-b")
+        generated = generate_session(result["plan"], runtime, catalogue, stop_seconds=60)
+        observed = generated["frames"][0]["sensor_states"]
+        self.assertEqual(observed["pir-b"]["state"], [1])
+        self.assertEqual(observed["pir-a"]["state"], [0])
+        self.assertGreater(observed["private-meter"]["consumption"][0], 0)
+        period["presence_sensor"] = "pir-a"
+        with self.assertRaisesRegex(ValueError, "cannot detect presence"):
+            resolve_plan(result["plan"], runtime, catalogue)
 
     def test_api_errors_and_truncation_do_not_leak_keys_or_server_response_bodies(self):
         for status in (400, 403, 404, 429, 500):

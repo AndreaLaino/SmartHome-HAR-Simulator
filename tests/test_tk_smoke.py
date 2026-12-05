@@ -429,7 +429,7 @@ class TkSmokeTests(unittest.TestCase):
         sessions = har_storage.list_sessions()
         self.assertEqual(len(sessions), 1)
         self.assertEqual(sessions[0]["provenance"], "scripted-synthetic")
-        self.assertIn("frame_encoding", har_storage.read_json(next((har_storage.DATA_DIR / "sessions").glob("*.json"))))
+        self.assertIn("frame_encoding", har_storage.read_json(har_storage.session_path(sessions[0]["session_id"])))
         self.assertEqual((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config), before)
         self.assertIsNone(getattr(self.ctx, "timer_app_instance", None))
 
@@ -900,6 +900,7 @@ class TkSmokeTests(unittest.TestCase):
         self.assertEqual(len(har_storage.list_sessions()), 3)
 
     def test_generated_source_data_trains_activates_and_recognizes_manual_interaction(self):
+        import csv
         import json
 
         self.window.geometry("1480x900")
@@ -909,6 +910,8 @@ class TkSmokeTests(unittest.TestCase):
         self.assertTrue(routine.train_after_save.get())
         proposed = routine._plan()
         proposed["periods"] = proposed["periods"][:1]
+        proposed["periods"][0]["require_device_on"] = True
+        proposed["periods"][0]["require_presence"] = False
         routine.api_key.set("FAKE_TEST_KEY")
         response = SimpleNamespace(status_code=200, json=lambda: {"candidates": [{
             "finishReason": "STOP", "content": {"parts": [{"text": json.dumps(proposed)}]}}]})
@@ -930,6 +933,12 @@ class TkSmokeTests(unittest.TestCase):
             self.assertEqual(len(models), 1, routine.status.get())
             model = models[0]
             self.assertEqual(model["display_name"], "Generated routine comparison")
+            folder = har_storage.house_directory("models", model["source_house_id"], model["source_house_label"])
+            model_path = folder / f"{model['model_id']}.json"
+            self.assertTrue(model_path.is_file())
+            with har_storage.sensor_csv_path(model_path).open(encoding="utf-8-sig", newline="") as stream:
+                row, = csv.DictReader(stream)
+            self.assertEqual((row["Activity"], row["routine-meter"]), ("cooking", "on"))
             self.assertEqual(self.ctx.har_config["model_id"], model["model_id"])
             self.assertEqual(set(model["models"]), {"random_forest", "gradient_boosting"})
             self.assertTrue(self.ctx.timer_app_instance.is_running)
@@ -994,7 +1003,7 @@ class TkSmokeTests(unittest.TestCase):
 
         routine = self._routine_training_house(source_count=1)
         original = har_storage.list_sessions()[0]
-        original_path = har_storage.DATA_DIR / "sessions" / f"{original['session_id']}.json"
+        original_path = har_storage.session_path(original["session_id"])
         original_bytes = original_path.read_bytes()
         target = next(item for item in demo_sessions(sessions_per_house=3) if item["partition"] == "target")
         har_storage.save_session(target, compact=True)
