@@ -41,6 +41,7 @@ python -m unittest discover -s tests -p test_cloud_import.py -v
 | Area | Regression and integration tests |
 | --- | --- |
 | Application lifecycle | `test_application_lifecycle.py`, `test_preferences.py`, `test_confirmations.py` |
+| Avatar, sensor map, and default scenario paths independent of the launch directory | `test_launch_directory.py` |
 | Clock, sensor ticks, fast-forward, session isolation | `test_simulation_runtime.py`, `test_core_simulator.py` |
 | Saved home through appliance cycle, HAR history, and log replay | `test_simulator_workflow.py` |
 | Scenario persistence, malformed inputs, save sessions | `test_scenario_persistence.py`, `test_scenario_io.py` |

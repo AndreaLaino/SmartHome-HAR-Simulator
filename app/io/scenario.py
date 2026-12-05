@@ -18,7 +18,7 @@ from read import (
 from app.context import AppContext
 from app.logging_setup import setup_logging
 from app.confirmations import ask_confirmation
-from app.save_paths import ensure_houses_dir, ensure_saves_dir, ensure_devices_dir
+from app.save_paths import BASE_DIR, ensure_houses_dir, ensure_saves_dir, ensure_devices_dir
 from app.ui.theme import apply_theme_tree, get_widget_theme_mode
 from models import Point, Sensor, Device, Door, Wall, is_fixture
 from lighting import LIGHT_TYPES, ensure_light_switches
@@ -50,6 +50,8 @@ def _ask_overwrite_or_append(parent, dest_path: str) -> str:
 
 
 logger = setup_logging("io.scenario")
+# Resolve "Load default" from the project, not from the launch directory.
+DEFAULT_SCENARIO_PATH = BASE_DIR / "saved.csv"
 
 
 def _point_to_tuple(p: Point) -> tuple:
@@ -366,8 +368,8 @@ def _load_scenario(ctx: AppContext, canvas, filename: str) -> None:
 
 
 def load_scenario_from_file(ctx: AppContext, canvas) -> None:
-    """Load the default save file: 'saved.csv'."""
-    load_scenario_from_path(ctx, canvas, "saved.csv")
+    """Load the project's default save file: 'saved.csv'."""
+    load_scenario_from_path(ctx, canvas, DEFAULT_SCENARIO_PATH)
 
 
 def load_scenario_from_path(ctx: AppContext, canvas, filename: str) -> bool:
