@@ -53,6 +53,32 @@ class RoutineTests(unittest.TestCase):
     def setUp(self):
         self.catalogue = default_catalogue()
 
+    def test_switched_off_control_never_contradicts_another_activity_at_the_same_place(self):
+        runtime = {"devices": [Device("tv", 100, 0, "TV", 120, 0, 0, 120), Fixture("sofa", 60, 0, "Sofa")],
+                   "sensors": [Sensor("pir", 0, 0, "PIR", 0, 1, 1, 0, direction=0),
+                               Sensor("tv-meter", 100, 0, "Smart Meter", 0, 200, 1, 0, associated_device="tv"),
+                               Sensor("sofa-load", 60, 0, "Weight", 0, 100, 1, 0, associated_device="sofa")],
+                   "walls": [], "doors": [], "rooms": [],
+                   "har_config": {"house_id": "sofa-house", "house_label": "Sofa house", "model_id": None}}
+        watching = {"start": "20:00", "end": "21:00", "labels": ["watching_tv"], "mode": "use",
+                    "category": "Device_Entertainment", "device_type": "TV",
+                    "require_device_on": True, "require_presence": True, "presence_at": "Sofa"}
+        relaxing = {"start": "18:00", "end": "18:30", "labels": ["relaxing"], "mode": "use",
+                    "category": "Device_Seating", "device_type": "Sofa"}
+
+        def sofa_controls(periods):
+            value = {"schema_version": 1, "name": "Evening", "periods": periods}
+            session = next(generate_source_sessions(value, runtime, self.catalogue, sample_seconds=300,
+                                                    metered_use=True))
+            episodes = session["generator"]["source_batch"]["supplementary_episodes"]
+            return [episode for episode in episodes if episode["kind"] == "time-matched-idle"
+                    and episode["plan"]["periods"][0]["mode"] == "idle"]
+
+        # Alone, watching TV gets a negative example on the sofa with the TV switched off.
+        self.assertEqual(len(sofa_controls([watching])), 1)
+        # Relaxing on that sofa is the plan's truth there, so no unlabelled sofa control is added.
+        self.assertEqual(sofa_controls([relaxing, watching]), [])
+
     def test_device_use_only_requires_power_when_the_plan_declares_it(self):
         from har.presence_policy import activity_requirements
 
