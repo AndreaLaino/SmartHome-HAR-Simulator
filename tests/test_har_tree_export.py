@@ -72,7 +72,16 @@ class HARTreeExportTests(unittest.TestCase):
         old_labels = list(model["labels"])
         new_labels = ["../../Cooking / relax", "..\\..\\Cooking \\ relax"]
         model["labels"] = new_labels
+        # Source input diagnostics are keyed by activity and validated against
+        # the labels, so rename them consistently with the classifiers.
+        renamed = dict(zip(old_labels, new_labels))
+        diagnostics = model["input_diagnostics"]
+        diagnostics["activities"] = {renamed[old]: value for old, value in diagnostics["activities"].items()}
+        for warning in diagnostics["warnings"]:
+            warning["activity"] = renamed[warning["activity"]]
         for child in model["models"].values():
+            if "input_diagnostics" in child:
+                child["input_diagnostics"] = deepcopy(diagnostics)
             child["labels"] = new_labels
             child["classifiers"] = {new: child["classifiers"][old] for old, new in zip(old_labels, new_labels)}
             for detector in child["classifiers"].values():

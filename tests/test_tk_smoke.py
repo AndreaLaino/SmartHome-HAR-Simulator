@@ -1046,7 +1046,8 @@ class TkSmokeTests(unittest.TestCase):
                 patch.object(routine, "_worker", side_effect=worker):
             routine._train_and_try(source_id, sessions, [])
         self.ctx.har_config["house_id"] = "replacement-house"
-        callbacks[0](({"display_name": "Previous-house model"}, None))
+        # The training worker returns the model, its sensor CSV and any tree-export error.
+        callbacks[0](({"display_name": "Previous-house model"}, None, None))
         self._wait_for_routine(routine)
         self.assertIsNone(self.ctx.har_config["model_id"])
         self.assertIsNone(getattr(self.ctx, "timer_app_instance", None))
@@ -2202,7 +2203,10 @@ class TkSmokeTests(unittest.TestCase):
         timer.advance_button.invoke()
         self.pump()
         self.assertEqual(timer.get_simulated_time(), "00:15")
-        self.assertEqual(session["frames"][-1]["time_seconds"], 900)
+        # The clock keeps running between start and advance, so a slow runner
+        # can add a fraction of a simulated second after the 15-minute jump.
+        self.assertGreaterEqual(session["frames"][-1]["time_seconds"], 900)
+        self.assertLess(session["frames"][-1]["time_seconds"], 960)
         saved_obj = next(item for item in session["frames"][-1]["devices"] if item["name"] == "wc")
         self.assertNotIn("power", saved_obj)
         self.assertNotIn("current_consumption", saved_obj)
