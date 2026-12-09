@@ -319,9 +319,16 @@ def exit_app(ctx: AppContext):
     ):
         if not _finish_har_recording(ctx):
             return
+        timer = getattr(ctx, "timer_app_instance", None)
+        if timer is not None:
+            # Close open activities so the session's dated activity log is saved.
+            close_current_activity(timer, None, ctx.house_state)
         routine = getattr(ctx, "_routine_generator_window", None)
         if routine is not None:
             routine.close()
+        consistency = getattr(ctx, "_routine_consistency_window", None)
+        if consistency is not None:
+            consistency.close()
         try:
             from app.preferences import capture_view_preferences, save_preferences
 

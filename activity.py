@@ -1,5 +1,6 @@
 """Learned activity recognition, interval logging and simulation polling."""
 
+from datetime import datetime
 import logging
 from uuid import uuid4
 
@@ -77,16 +78,57 @@ def process_activities(
             })
         except (OSError, ValueError) as error:
             logger.warning("Unable to save HAR comparison: %s", error)
+    _attach_routine_context(result, runtime_sources, timer_app_instance, now)
     detected = result.get("activities", []) if (
         result.get("status") == "partial" or (result.get("status") == "ready" and not result.get("abstained"))
     ) else []
-    update_activity_state(now, detected, state, log_state)
+    update_activity_state(now, detected, state, log_state, log_time=_dated(timer_app_instance, now))
     if activity_label is not None:
         show = getattr(type(activity_label), "show_prediction", None)
         if callable(show):
             show(activity_label, result)
         else:
             activity_label.config(text=_learned_activity_text(result))
+
+
+def _dated(timer_app_instance, clock):
+    """Simulated date and time for the activity log, so logs from different saves can be merged by day."""
+    date = getattr(timer_app_instance, "current_date", None)
+    try:
+        datetime.strptime(date, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return clock
+    return f"{date} {clock}"
+
+
+def _attach_routine_context(result, runtime_sources, timer_app_instance, now):
+    """Add the person profile's weekly-routine context for the simulated weekday and time."""
+    profile_id = (runtime_sources.get("har_config") or {}).get("profile_id")
+    if not profile_id:
+        return
+    from har.consistency import live_context
+    from har.profiles import load_report
+    from har.temporal import clock_seconds
+
+    report = load_report(profile_id)
+    if report is None:
+        return
+    try:
+        weekday = datetime.strptime(timer_app_instance.current_date, "%Y-%m-%d").weekday()
+        clock = clock_seconds(now)
+    except (AttributeError, TypeError, ValueError):
+        return
+    context = live_context(report, weekday, clock)
+    result["routine"] = context
+    for child in (result.get("comparisons") or {}).values():
+        child["routine"] = context
+
+
+def _routine_line(result, activities):
+    from har.consistency import format_live_line
+
+    line = format_live_line(result.get("routine"), activities)
+    return f"\n{line}" if line else ""
 
 
 def reset_activity_display(activity_label):
@@ -108,24 +150,23 @@ def _learned_activity_text(result):
     if status in {"ready", "partial", "uncertain"} and "activity_confidences" in result:
         confidences = result["activity_confidences"]
         activities = ", ".join(f"{name} ({confidences[name]:.0%})" for name in sorted(result["activities"]))
-        text = "Activities (ML): " + (activities or ("None" if status == "ready" else "none confirmed"))
+        text = "Activities (ML, uncalibrated %): " + (activities or ("None" if status == "ready" else "none confirmed"))
         uncertain = result.get("uncertain_activities", [])
         if uncertain:
             text += "\nUncertain: " + ", ".join(f"{name} ({confidences[name]:.0%})" for name in uncertain)
         if result.get("time_context"):
-            text += "\nUses sensors and routine time."
             if result.get("clock_missing"):
-                text += " Simulated clock unavailable."
+                text += "\nSimulated clock unavailable."
             if result.get("time_excluded_activities"):
                 text += "\nOutside allowed time: " + ", ".join(result["time_excluded_activities"])
-        return text + "\nConfidence is uncalibrated."
+        return text + _routine_line(result, result["activities"])
     if status == "ready" and not result.get("abstained"):
         activities = ", ".join(sorted(result.get("activities", []))) or "None"
         text = "Activities (ML): " + activities
         confidence = result.get("confidence")
         if confidence is not None:
             text += f"\nModel confidence: {confidence:.0%} (uncalibrated)"
-        return text
+        return text + _routine_line(result, result.get("activities", []))
     if status == "no_model":
         return "Activity recognition: no trained model · record labelled examples and train a model"
     if status == "uncertain" or (result.get("abstained") and status != "error"):
@@ -170,20 +211,21 @@ def monitor_activities(canvas, activity_label, timer_app_instance, sensor_states
         state["monitor_job"] = canvas.after(1000, poll_activities)
 
 
-def update_activity_state(current_time, detected_activities, state: dict, log_state: dict):
+def update_activity_state(current_time, detected_activities, state: dict, log_state: dict, log_time=None):
     current_activities = state["current_activities"]
     activity_sessions = state["activity_sessions"]
+    log_time = current_time if log_time is None else log_time
 
     for activity in sorted(detected_activities):
         if activity not in current_activities:
             current_activities[activity] = current_time
-            log_activity_start(activity, current_time, log_state)
+            log_activity_start(activity, log_time, log_state)
 
     ended = [activity for activity in current_activities if activity not in detected_activities]
     for activity in ended:
         start = current_activities.pop(activity)
         activity_sessions.setdefault(activity, []).append({"start": start, "end": current_time})
-        log_activity_end(activity, current_time, log_state)
+        log_activity_end(activity, log_time, log_state)
 
 
 def close_current_activity(timer_app_instance, activity_label=None, house_state: HouseState | None = None):
@@ -200,13 +242,34 @@ def close_current_activity(timer_app_instance, activity_label=None, house_state:
     activity_sessions = state["activity_sessions"]
 
     now = timer_app_instance.get_simulated_time()
+    log_time = _dated(timer_app_instance, now)
 
     for act, start in list(current_activities.items()):
         activity_sessions.setdefault(act, []).append({"start": start, "end": now})
-        log_activity_end(act, now, log_state)
+        log_activity_end(act, log_time, log_state)
     current_activities.clear()
 
     if activity_label:
         reset_activity_display(activity_label)
 
-    log_end_of_simulation(now, log_state)
+    log_end_of_simulation(log_time, log_state)
+    if house_state is not None:
+        _save_activity_log_with_session(house_state, log_state)
+
+
+def _save_activity_log_with_session(house_state, log_state):
+    """Keep the recognized activities next to the simulation's interaction log."""
+    if not log_state["activity_log"]:
+        return
+    from pathlib import Path
+
+    from app.save_paths import get_session_subdir
+    from log import _interaction_log_state, save_activity_log
+
+    session_dir = _interaction_log_state(house_state).get("interaction_session_dir")
+    if not session_dir or not Path(session_dir).is_dir():
+        return
+    try:
+        save_activity_log(str(get_session_subdir("activities", Path(session_dir)) / "activity_log.csv"), log_state)
+    except (OSError, ValueError) as error:
+        logger.warning("Unable to save the activity log: %s", error)

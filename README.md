@@ -48,9 +48,13 @@ walls, doors, sensors, and devices from scratch.
 
 The menu bar is ordered **File → Settings → Simulation → Scenario → Training**.
 The application interface and generated explanations use English; user-entered
-names and activity labels keep their original text.
+names keep their original text. New activity labels, whether typed, recorded,
+written in a routine or proposed by Gemini, are written in lowercase with
+underscores (`Returning home` becomes `returning_home`); saved recordings and
+models are not rewritten.
 **Training** groups learned activity recognition and Gemini-assisted daily routine
-generation, including model training, two-house probes and optional tree images.
+generation, including model training, two-house probes, weekly routine
+consistency and optional tree images.
 
 On macOS, **Save As** uses the application's file browser. Choose a folder,
 enter the file name, and press **Save**; `.csv` is
@@ -268,8 +272,8 @@ To train from existing recordings or record source/target sessions, use
 the map. The avatar remains under manual control.
 
 The panel starts with 12 activity labels: cooking, eating, relaxing, sleeping,
-working, cleaning, laundry, washing dishes, using the bathroom, showering,
-leaving home, and returning home. **No activity (idle)** is a separate option.
+working, cleaning, doing_laundry, washing_dishes, toileting, showering,
+leaving_home, and returning_home. **No activity (idle)** is a separate option.
 These are recording labels; recognition still requires labelled examples and
 a trained model. Custom labels and names in saved recordings/models are also listed.
 
@@ -315,6 +319,82 @@ Paired live predictions, simulated time, model IDs, and any current recording
 labels are appended to `saves/<session>/har_comparison.jsonl`. Without a labelled
 recording the expected activity is `null`; predictions are never treated as truth.
 The existing Activity Log continues to show Random Forest activity intervals.
+Its times include the simulated date (`2026-01-05 11:30`), and resetting the
+simulation, opening another house or exiting saves it as
+`saves/<session>/activities/activity_log.csv`, so logs from different saves can
+be merged into a person profile.
+
+**House setup**, below the compact clock controls on the right, chooses the
+model active in the open house and the person who lives there (**None** for
+neither). **New…** creates a person profile and **Routine…** opens its weekly
+routine. Both choices are saved with the scenario, like a model activated from
+Learned activity recognition; scenes saved before this change open without a
+person. The panel also shows the person's overall routine consistency.
+
+**Training > Weekly routine consistency…** measures how regularly one person
+repeats their routine. Consistency belongs to a **person profile**, not to a
+house: a profile holds the person's weekly routine and one activity history,
+`har_data/profiles/<profileID>/activities.csv` (`activity,start,end,house_id,
+house_label,source`), with the days they lived in any house. The window works
+on the person of the open house; choosing or creating a profile there also
+assigns it to the house. Each Monday is compared only with the other Mondays,
+each Tuesday with the other Tuesdays, and so on; different weekdays are never
+compared with each other. Assign a daily routine saved by the routine generator
+to each weekday (**Copy to weekdays** repeats Monday until Friday), or load and
+save the assignment as a weekly routine JSON; the profile keeps it.
+**Generate days in this house** adds the chosen number of **Days** from the
+**First date** (the day after the profile's last day, or the simulated date) with
+the routine's true activities, assigned to the open house. Each date has its own
+variation, so days generated later, for example seven at a time in different
+saves, continue the routine instead of repeating it. **Time shift** moves each
+period's start and end by up to the given minutes and **Skip chance** is the
+probability that a period does not happen that day; with synthetic days the
+score therefore reflects these settings, not a real person. A weekday needs at
+least two days, so 14 days give a first result for every weekday with a
+routine. **Import activity logs…** reads one or more files of labelled
+activities instead and assigns them to the open house: a CSV with
+`activity,start,end` columns and dates such as `2026-01-05 11:00` (including
+the activity log saved with each simulation), or a CASAS annotated file
+(`date time sensor value Activity begin|end`). Activity logs saved before dates
+were added contain only times and cannot be imported. Only the activity
+annotations are used; raw sensor readings are ignored. Intervals crossing
+midnight are split, and only dates with labelled activity count. When new days
+include dates already in the profile, a dialog asks whether to overwrite those
+days, keep the existing ones, or add to them (identical rows are stored once,
+but the same day may then contain overlapping activities); Cancel adds nothing.
+`python scripts/convert_casas_to_activity_log.py real_data_activities/aruba.txt`
+converts a CASAS file to that CSV (`aruba_activities.csv` next to the input;
+`-o` chooses another file and `--force` replaces an existing one). Keep
+downloaded datasets in `real_data_activities/`, which Git ignores. Imported
+names use the simulator's activity names: Meal_Preparation → cooking, Relax →
+relaxing, Sleeping → sleeping, Eating → eating, Work → working, Bed_to_Toilet →
+toileting, Wash_Dishes → washing_dishes, Enter_Home → returning_home,
+Leave_Home → leaving_home and Housekeeping → cleaning. Other names only become
+lowercase with underscores; the script's `--keep-names` writes the original
+CASAS names. This translates names of the same activity and never infers an
+activity from a device.
+
+An activity's usual window on a weekday covers the minutes where, in more than
+half of the other days of the same weekday, the activity happens within
+**Tolerance** minutes; a day never counts towards its own usual routine. Applying
+the tolerance before counting lets short activities at slightly different times,
+such as a six-minute breakfast between 07:20 and 07:45, form a habit. Day
+minutes inside the usual window and usual minutes near the day's activity
+match. Scores are weighted by time, so long activities count more than
+one-minute events; the per-activity table shows each activity separately. The
+window shows the overall score, the score per weekday (at least two days are
+needed) and, per weekday and activity, in how many days it occurs, its usual
+start and the median start shift. This is routine regularity, not model accuracy;
+no model, sensor reading or LLM is used. **Show** limits the results to one house
+of the profile; **Recompute** applies a new tolerance. The all-houses report is
+saved as `har_data/profiles/<profileID>/consistency.json`; reports saved per
+house by earlier versions are kept but no longer used. During Manual simulation
+in a house with a person, the activity line then adds that person's consistency
+for the simulated weekday and marks
+each recognized activity as usual (within the tolerance on at least half of
+those days), occasional or unusual at that time, listing
+activities that usually happen then but were not recognized. The model may
+already use routine time, so it tends to agree with the usual routine.
 
 **Training > Compare houses…** opens a separate window with two saved CSV scenarios
 or recorded scene snapshots and one saved model. It can be used without opening

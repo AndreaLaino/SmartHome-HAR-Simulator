@@ -439,12 +439,12 @@ def build_home_ui(ctx: AppContext):
         anchor="w",
     ).pack(anchor="w", pady=1)
 
-    # Timer at the top - takes most space
+    # Compact timer: its space is reserved before Manual mode creates the controls.
     timer_container = set_theme_role(
-        tk.Frame(right_container, bg="lightgrey", width=400, height=650),
+        tk.Frame(right_container, bg="lightgrey", width=400, height=270),
         "panel",
     )
-    timer_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=(4, 10))
+    timer_container.pack(side=tk.TOP, fill=tk.X, expand=False, padx=10, pady=(4, 4))
     timer_container.pack_propagate(False)
     timer_frame = set_theme_role(
         tk.Frame(timer_container, bg="lightgrey", width=400),
@@ -453,12 +453,16 @@ def build_home_ui(ctx: AppContext):
     timer_frame.pack(fill=tk.BOTH, expand=True)
     ctx.timer_frame = timer_frame
 
-    # Reserve the results' requested height before giving the timer the remaining space.
+    from app.ui.house_setup import build_house_setup
+
+    build_house_setup(ctx, right_container).frame.pack(side=tk.TOP, fill=tk.X, padx=16, pady=(0, 4))
+
+    # Recognized activities and routine consistency use the remaining space.
     activity_container = set_theme_role(
         tk.Frame(right_container, bg="lightgrey", width=400, height=150),
         "panel",
     )
-    activity_container.pack(side=tk.BOTTOM, fill=tk.X, expand=False, padx=10, pady=2, before=timer_container)
+    activity_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=2)
     activity_container.pack_propagate(False)
     ctx.activity_frame = activity_container
 
@@ -514,6 +518,16 @@ def build_home_ui(ctx: AppContext):
     training_menu.add_command(
         label="Generate daily routine…",
         command=lambda: ctx.window.after_idle(routine_generator),
+    )
+
+    def routine_consistency():
+        from app.ui.routine_consistency import open_routine_consistency
+
+        open_routine_consistency(ctx)
+
+    training_menu.add_command(
+        label="Weekly routine consistency…",
+        command=lambda: ctx.window.after_idle(routine_consistency),
     )
 
     def compare_houses():

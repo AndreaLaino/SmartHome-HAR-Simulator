@@ -88,6 +88,9 @@ llm_smartmeter_profiles.json
 
 # Local scratch / archives
 /ignora/
+
+# Downloaded real activity datasets (for example CASAS); keep them out of commits
+/real_data_activities/
 *.zip
 .lgd-*
 

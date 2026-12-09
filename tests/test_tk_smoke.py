@@ -174,7 +174,8 @@ class TkSmokeTests(unittest.TestCase):
         training = self.window.nametowidget(menubar.entrycget("Training", "menu"))
         self.assertIs(training, self.ctx.training_menu)
         labels = [training.entrycget(index, "label") for index in range(training.index("end") + 1)]
-        self.assertEqual(labels, ["Learned activity recognition…", "Generate daily routine…", "Compare houses…"])
+        self.assertEqual(labels, ["Learned activity recognition…", "Generate daily routine…",
+                                  "Weekly routine consistency…", "Compare houses…"])
         scenario_labels = [self.ctx.scenario_menu.entrycget(index, "label")
                            for index in range(self.ctx.scenario_menu.index("end") + 1)
                            if self.ctx.scenario_menu.type(index) == "command"]
@@ -225,6 +226,10 @@ class TkSmokeTests(unittest.TestCase):
                 {"status": "ready", "activities": ["cooking", "relaxing"], "confidence": .75},
                 {"status": "ready", "activities": ["eating", "relaxing"],
                  "activity_confidences": {"eating": .8, "relaxing": .9}},
+                {"status": "ready", "activities": ["eating", "relaxing"],
+                 "activity_confidences": {"eating": .8, "relaxing": .9},
+                 "routine": {"weekday": "Monday", "consistency": .78, "days": 4,
+                             "shares": {"eating": .75, "cooking": .5}}},
                 {"status": "partial", "activities": ["relaxing"], "abstained": True,
                  "activity_confidences": {"eating": .52, "relaxing": .9}, "uncertain_activities": ["eating"]},
                 {"status": "uncertain", "activities": [], "abstained": True,
@@ -490,6 +495,89 @@ class TkSmokeTests(unittest.TestCase):
         self.assertTrue(routine._closed)
         self.assertIsNone(self.ctx._routine_generator_window)
 
+    def test_person_profile_days_are_generated_merged_and_shown_in_house_setup(self):
+        from app.ui.routine_consistency import open_routine_consistency
+        from har import profiles
+        from har.routines import example_plan
+        from har.runtime import current_runtime
+
+        self.load_home()
+        setup = self.ctx._house_setup
+        self.assertEqual((setup.model.get(), setup.profile.get()), ("None", "None"))
+        with patch("app.ui.house_setup.simpledialog.askstring", return_value="Andrea"):
+            setup.new_profile()
+        self.pump()
+        window = self.ctx._routine_consistency_window
+        self.addCleanup(window.close)
+        profile_id = self.ctx.har_config["profile_id"]
+        self.assertEqual((setup.profile.get(), window.profile_name.get()), ("Andrea", "Andrea"))
+        self.assertIs(open_routine_consistency(self.ctx), window)
+        self.ctx.training_menu.invoke("Weekly routine consistency…")
+        self.pump()
+        self.assertIs(self.ctx._routine_consistency_window, window)
+        plan = example_plan(current_runtime(self.ctx), window.catalogue)
+        day_path, week_path = self.root / "day.json", self.root / "week.json"
+        har_storage.atomic_json(day_path, plan)
+        with patch("app.ui.routine_consistency.ask_open_file", return_value=str(day_path)):
+            window.choose_day("Monday")
+        window.copy_or_clear("Monday")
+        self.assertEqual(window.day_labels["Friday"].cget("text"), plan["name"])
+        with patch("app.ui.routine_consistency.ask_save_file", return_value=str(week_path)):
+            window.save_weekly()
+        window.copy_or_clear("Friday")
+        self.assertEqual(window.day_labels["Friday"].cget("text"), "No routine")
+        with patch("app.ui.routine_consistency.ask_open_file", return_value=str(week_path)):
+            window.load_weekly()
+        self.assertEqual(window.day_labels["Friday"].cget("text"), plan["name"])
+
+        def wait():
+            deadline = time.monotonic() + 10
+            while window._busy and time.monotonic() < deadline:
+                self.pump()
+                time.sleep(.01)
+            self.pump()
+        window.day_count.set("14")
+        window.first_date.set("2026-01-05")
+        window.generate()
+        wait()
+        self.assertEqual(len(window.summary.get_children()), 5)
+        self.assertGreater(len(window.detail.get_children()), 0)
+        self.assertIn("Overall consistency of Andrea", window.overall.cget("text"))
+        self.assertEqual(window.first_date.get(), "2026-01-17")  # the next day after the weekdays generated
+        self.assertIsNotNone(profiles.load_report(profile_id))
+        self.assertEqual(profiles.load_profile(profile_id)["settings"]["days"], 14)
+        setup.refresh()
+        self.assertIn("Routine consistency of Andrea", setup.status.get())
+
+        # A date already in the profile asks what to do; here the existing day is kept.
+        window.day_count.set("1")
+        window.first_date.set("2026-01-05")
+        with patch("app.ui.routine_consistency.ask_merge_policy", return_value="skip") as ask:
+            window.generate()
+            wait()
+        ask.assert_called_once()
+        self.assertIn("1 existing day(s) kept unchanged", window.status.get())
+        log = self.root / "activity_log.csv"
+        log.write_text("activity,start,end\ncooking,2026-02-02 12:00,2026-02-02 12:30\n", encoding="utf-8")
+        with patch("app.ui.routine_consistency.ask_open_files", return_value=[str(log)]):
+            window.import_logs()
+            wait()
+        self.assertIn("Imported activity_log.csv", window.status.get())
+        self.assertEqual(max(row["start"] for row in profiles.read_activities(profile_id)).date().isoformat(),
+                         "2026-02-02")
+        self.assertEqual(len(window.filter_combo.cget("values")), 2)
+        window.house_filter.set(window.filter_combo.cget("values")[1])
+        window.show_filtered()
+        wait()
+        self.assertIn(self.ctx.har_config["house_label"], window.overall.cget("text"))
+        setup.model.set("None")
+        setup.choose_model()
+        self.assertIsNone(self.ctx.har_config["model_id"])
+        scenario._clear_scenario(self.ctx, self.ctx.canvas)
+        self.pump()
+        self.assertTrue(window._closed)
+        self.assertIsNone(self.ctx._routine_consistency_window)
+
     def test_routine_generator_displays_sanitized_google_error_and_allows_retry(self):
         from app.ui.routine_generator import open_routine_generator
 
@@ -565,7 +653,7 @@ class TkSmokeTests(unittest.TestCase):
         routine.train_after_save.set(False)
         routine.generate()
         self._wait_for_routine(routine)
-        self.assertEqual(har_storage.load_activity_names(), ["cooking", "baking bread"])
+        self.assertEqual(har_storage.load_activity_names(), ["cooking", "baking_bread"])
         sessions = har_storage.list_sessions()
         self.assertEqual(len(sessions), 1)
         self.assertTrue(sessions[0]["generator"]["planning"]["allow_new_activities"])
@@ -612,16 +700,16 @@ class TkSmokeTests(unittest.TestCase):
             self._wait_for_routine(routine)
             self.assertIsNone(getattr(self.ctx, "_learned_har_window", None))
             model = har_storage.list_models()[0]
-            self.assertEqual(model["labels"], ["baking bread"])
+            self.assertEqual(model["labels"], ["baking_bread"])
             self.assertEqual(self.ctx.har_config["model_id"], model["model_id"])
-            self.assertIn("baking bread", har_storage.load_activity_names())
+            self.assertIn("baking_bread", har_storage.load_activity_names())
             x, y = to_canvas(self.ctx.canvas, 100, 100)
             interaction(self.ctx.canvas, self.ctx.timer_app_instance, SimpleNamespace(x=x, y=y),
                         self.ctx.activity_label, self.ctx.house_state, self.ctx._manual_runtime_sources)
             self.ctx.timer_app_instance.advance_button.invoke()
             self.pump()
             for prediction in self.ctx.house_state.activity_state()["har_prediction"]["comparisons"].values():
-                self.assertIn("baking bread", prediction["activities"])
+                self.assertIn("baking_bread", prediction["activities"])
 
     def test_gemini_skips_unknown_labelled_periods_and_saved_gaps_are_not_negative_examples(self):
         import json
@@ -1275,7 +1363,7 @@ class TkSmokeTests(unittest.TestCase):
             hat.event_generate("<Button-1>", x=17, y=17)
             self.pump()
         self.assertTrue(panel.visible)
-        self.assertIn("custom from saved recording", panel.activity_buttons)
+        self.assertIn("custom_from_saved_recording", panel.activity_buttons)
         self.assertIn("cooking", panel.activity_buttons)
         self.assertNotIn("history scanned", panel.status.get())
         self.assertNotIn("models loaded", panel.status.get())
@@ -1285,12 +1373,12 @@ class TkSmokeTests(unittest.TestCase):
         panel, hat = self.open_training_panel()
         self.assertEqual(set(panel.activity_buttons), {
             "cooking", "eating", "relaxing", "sleeping", "working", "cleaning",
-            "laundry", "washing dishes", "using the bathroom", "showering",
-            "leaving home", "returning home",
+            "doing_laundry", "washing_dishes", "toileting", "showering",
+            "leaving_home", "returning_home",
         })
         panel.activity_canvas.yview_moveto(1)
         self.pump()
-        last_button = panel.activity_buttons["returning home"]
+        last_button = panel.activity_buttons["returning_home"]
         self.assertGreaterEqual(last_button.winfo_rooty(), panel.activity_canvas.winfo_rooty())
         self.assertLessEqual(
             last_button.winfo_rooty() + last_button.winfo_height(),
@@ -1309,7 +1397,7 @@ class TkSmokeTests(unittest.TestCase):
         self.assertEqual(str(panel.partition_combo.cget("state")), "disabled")
         last_button.invoke()
         timer.advance_button.invoke()
-        self.assertEqual(session["frames"][-1]["labels"], ["returning home"])
+        self.assertEqual(session["frames"][-1]["labels"], ["returning_home"])
         last_button.invoke()
         panel.activity_buttons["cooking"].invoke()
         panel.activity_buttons["relaxing"].invoke()
@@ -1347,7 +1435,7 @@ class TkSmokeTests(unittest.TestCase):
         panel.stop_button.invoke()
         saved, = har_storage.list_sessions()
         self.assertEqual(saved["session_id"], identifier)
-        self.assertTrue(any(frame["labels"] == ["returning home"] for frame in saved["frames"]))
+        self.assertTrue(any(frame["labels"] == ["returning_home"] for frame in saved["frames"]))
         self.assertGreaterEqual(len(saved["frames"]), 45)
         self.assertFalse(har_runtime.recording_status(self.ctx)["recording"])
         self.assertTrue(timer.is_running)  # Stop & save affects recording, not the clock.
@@ -1410,7 +1498,7 @@ class TkSmokeTests(unittest.TestCase):
         editor.labels.set("custom from advanced UI")
         editor.apply_labels()
         panel.refresh()
-        self.assertEqual(panel.selected_labels(), ["custom from advanced UI"])
+        self.assertEqual(panel.selected_labels(), ["custom_from_advanced_ui"])
         self.assertEqual(panel.partition.get(), "Target (test)")
         self.assertEqual(str(panel.record_button.cget("state")), "disabled")
         self.ctx.timer_app_instance.start_stop_button.invoke()
@@ -1423,14 +1511,14 @@ class TkSmokeTests(unittest.TestCase):
         self.assertEqual(panel.partition.get(), "Source (training)")
         self.assertIsNone(self.ctx._learned_har_window)
         saved, = har_storage.list_sessions()
-        self.assertEqual(saved["frames"][-1]["labels"], ["custom from advanced UI"])
+        self.assertEqual(saved["frames"][-1]["labels"], ["custom_from_advanced_ui"])
         panel.frame.destroy()
         self.assertIsNone(self.ctx._training_panel)
         self.assertIsNone(panel._poll_job)
         replacement, _hat = self.open_training_panel()
-        long_name = "reading a very long book while sitting comfortably"
+        long_name = "reading_a_very_long_book_while_sitting_comfortably"
         self.assertIn(long_name, replacement.activity_buttons)
-        self.assertIn("custom from advanced UI", replacement.activity_buttons)
+        self.assertIn("custom_from_advanced_ui", replacement.activity_buttons)
         observed_columns = []
         for geometry in ("1480x900", "720x800", "1480x900"):
             self.window.geometry(geometry)

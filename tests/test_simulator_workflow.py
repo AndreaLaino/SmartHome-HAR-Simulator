@@ -100,10 +100,13 @@ class SimulatorWorkflowTests(unittest.TestCase):
             self.assertEqual(state.active_cycles(), {})
             self.assertEqual(state.sensor_states()["meter"]["consumption"], [200, 100, 0])
             self.assertEqual(state.sensor_states()["meter"]["state"], [1, 1, 0])
-            with (root / "activities.csv").open(encoding="utf-8", newline="") as stream:
-                self.assertEqual(list(csv.DictReader(stream)), [
-                    {"activity": "laundry", "start": "12:01", "end": "12:03"},
-                ])
+            # The simulated date lets logs from different saves be merged by day;
+            # closing the activities also saves the log with the simulation's files.
+            for saved in (root / "activities.csv", root / "activities" / "activity_log.csv"):
+                with saved.open(encoding="utf-8", newline="") as stream:
+                    self.assertEqual(list(csv.DictReader(stream)), [
+                        {"activity": "laundry", "start": "2026-07-14 12:01", "end": "2026-07-14 12:03"},
+                    ])
 
             ctx = SimpleNamespace(automatic_state={})
             interactions = root / "interactions" / "interactions.csv"

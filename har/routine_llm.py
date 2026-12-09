@@ -5,6 +5,7 @@ import json
 import re
 
 import requests
+from har import storage
 from har.pir_context import room_index
 from har.temporal import TimeConstraintError
 from models import is_fixture
@@ -61,7 +62,7 @@ def validate_activity_policy(plan, existing_names, *, allow_new_activities=True)
         raise ValueError("Existing activities must be a list of nonempty names.")
     if not allow_new_activities and not existing_names:
         raise ValueError("No saved activities are available. Enable 'Allow new activities (English)' or add activities first.")
-    known = set(existing_names)
+    known = {storage.normalize_activity_name(name) for name in existing_names}
     proposed = list(dict.fromkeys(label for period in plan["periods"]
                                   for label in (period.get("labels") or []) if label not in known))
     if proposed and not allow_new_activities:

@@ -30,7 +30,7 @@ class TimerApp:
         self._closed = False
 
         self.timer_frame = tk.Frame(parent, width=400, height=500, bg="lightgrey", bd=2, relief="sunken")
-        self.timer_frame.pack(side="right", fill="both", padx=15, pady=15, expand=True)
+        self.timer_frame.pack(side="right", fill="both", padx=6, pady=4, expand=True)
 
         self.is_running = False
         self.start_time = None
@@ -43,59 +43,57 @@ class TimerApp:
         self.last_update = None
         initial_start_hour = self._initial_start_hour()
 
-        self.timer_frame.columnconfigure(0, weight=1)
+        self.timer_frame.columnconfigure((0, 1), weight=1, uniform="timer")
 
         self.label = tk.Label(
             self.timer_frame,
             text=f"Time: {initial_start_hour} \n Date: {self.current_date}",
-            font=("Helvetica", 22),
+            font=("Helvetica", 16),
             bg="lightgrey",
         )
-        self.label.grid(row=0, column=0, pady=(25, 20), padx=5, sticky="ew")
+        self.label.grid(row=0, column=0, columnspan=2, pady=(10, 6), padx=5, sticky="ew")
 
         # Input for start time
         self.start_hour_label = tk.Label(
             self.timer_frame,
             text="Start Hour (HH:MM):",
-            font=("Helvetica", 15),
+            font=("Helvetica", 11),
             bg="lightgrey",
         )
-        self.start_hour_label.grid(row=1, column=0, pady=(15, 10), padx=5, sticky="ew")
+        self.start_hour_label.grid(row=1, column=0, pady=4, padx=(12, 4), sticky="e")
 
-        self.start_hour_entry = tk.Entry(self.timer_frame, font=("Helvetica", 16), width=15, justify="center")
-        self.start_hour_entry.grid(row=2, column=0, pady=(10, 20), padx=20, ipady=10, sticky="ew")
+        self.start_hour_entry = tk.Entry(self.timer_frame, font=("Helvetica", 12), width=8, justify="center")
+        self.start_hour_entry.grid(row=1, column=1, pady=4, padx=(4, 12), ipady=3, sticky="ew")
 
         self.start_hour_entry.insert(0, initial_start_hour)
 
-        # Start/Stop Button
-        self.start_stop_button = tk.Button(self.timer_frame, text="Start", font=("Helvetica", 15, "bold"), command=self.start_stop)
-        self.start_stop_button.grid(row=3, column=0, pady=(15, 10), padx=20, sticky="ew", ipady=15)
+        # Start/Stop and Reset buttons
+        self.start_stop_button = tk.Button(self.timer_frame, text="Start", font=("Helvetica", 12, "bold"), command=self.start_stop)
+        self.start_stop_button.grid(row=2, column=0, pady=4, padx=(12, 4), sticky="ew", ipady=4)
+
+        self.reset_button = tk.Button(self.timer_frame, text="Reset", font=("Helvetica", 12), command=self.reset)
+        self.reset_button.grid(row=2, column=1, pady=4, padx=(4, 12), sticky="ew", ipady=4)
 
         # Speed controls
         speed_frame = tk.Frame(self.timer_frame, bg="lightgrey")
-        speed_frame.grid(row=4, column=0, pady=(5, 10), padx=20, sticky="ew")
+        speed_frame.grid(row=3, column=0, columnspan=2, pady=4, padx=12, sticky="ew")
         speed_frame.columnconfigure((0, 1, 2, 3), weight=1)
 
-        tk.Label(speed_frame, text="Speed", font=("Helvetica", 12), bg="lightgrey").grid(row=0, column=0, padx=4)
-        self.speed_1x_button = tk.Button(speed_frame, text="1x", font=("Helvetica", 12), command=lambda: self.set_speed(1))
-        self.speed_2x_button = tk.Button(speed_frame, text="2x", font=("Helvetica", 12), command=lambda: self.set_speed(2))
-        self.speed_5x_button = tk.Button(speed_frame, text="5x", font=("Helvetica", 12), command=lambda: self.set_speed(5))
+        tk.Label(speed_frame, text="Speed", font=("Helvetica", 11), bg="lightgrey").grid(row=0, column=0, padx=4)
+        self.speed_1x_button = tk.Button(speed_frame, text="1x", font=("Helvetica", 11), command=lambda: self.set_speed(1))
+        self.speed_2x_button = tk.Button(speed_frame, text="2x", font=("Helvetica", 11), command=lambda: self.set_speed(2))
+        self.speed_5x_button = tk.Button(speed_frame, text="5x", font=("Helvetica", 11), command=lambda: self.set_speed(5))
         self.speed_1x_button.grid(row=0, column=1, padx=4, sticky="ew")
         self.speed_2x_button.grid(row=0, column=2, padx=4, sticky="ew")
         self.speed_5x_button.grid(row=0, column=3, padx=4, sticky="ew")
         self._update_speed_buttons()
 
-        # Advance 15 min Button
-        self.advance_button = tk.Button(self.timer_frame, text="Advance 15 min", font=("Helvetica", 15), command=self.advance_time)
-        self.advance_button.grid(row=5, column=0, pady=(15, 10), padx=20, sticky="ew", ipady=15)
+        # Advance buttons
+        self.advance_button = tk.Button(self.timer_frame, text="Advance 15 min", font=("Helvetica", 11), command=self.advance_time)
+        self.advance_button.grid(row=4, column=0, pady=(4, 10), padx=(12, 4), sticky="ew", ipady=4)
 
-        # Advance 1 hour Button
-        self.advance_hour_button = tk.Button(self.timer_frame, text="Advance 1 hour", font=("Helvetica", 15), command=self.advance_hour)
-        self.advance_hour_button.grid(row=6, column=0, pady=(15, 10), padx=20, sticky="ew", ipady=15)
-
-        # Reset Button
-        self.reset_button = tk.Button(self.timer_frame, text="Reset", font=("Helvetica", 15), command=self.reset)
-        self.reset_button.grid(row=7, column=0, pady=(15, 25), padx=20, sticky="ew", ipady=15)
+        self.advance_hour_button = tk.Button(self.timer_frame, text="Advance 1 hour", font=("Helvetica", 11), command=self.advance_hour)
+        self.advance_hour_button.grid(row=4, column=1, pady=(4, 10), padx=(4, 12), sticky="ew", ipady=4)
 
         self.update_timer()
 

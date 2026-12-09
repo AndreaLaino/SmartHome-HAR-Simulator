@@ -221,18 +221,37 @@ class CategoryStorageTests(unittest.TestCase):
         self.assertEqual(storage.list_session_metadata(), [])
         self.assertEqual(storage.list_model_metadata(), [])
 
-    def test_shared_activity_names_are_optional_and_preserve_exact_label_spelling(self):
+    def test_shared_activity_names_are_optional_and_written_lowercase_with_underscores(self):
         self.assertEqual(storage.load_activity_names(), [])
         self.assertFalse(storage.DATA_DIR.exists())
-        path = storage.save_activity_names([" cooking ", "relaxing", "cooking", "Cooking", "attività personale"])
+        path = storage.save_activity_names([" cooking ", "relaxing", "cooking", "Cooking", "attività personale",
+                                            "Returning  home", "bed-to_toilet"])
         self.assertEqual(path, storage.DATA_DIR / "activities.json")
-        self.assertEqual(storage.load_activity_names(), ["cooking", "relaxing", "Cooking", "attività personale"])
-        self.assertEqual(storage.read_json(path), {
-            "schema_version": 1, "activities": ["cooking", "relaxing", "Cooking", "attività personale"],
-        })
+        expected = ["cooking", "relaxing", "attività_personale", "returning_home", "bed_to_toilet"]
+        self.assertEqual(storage.load_activity_names(), expected)
+        self.assertEqual(storage.read_json(path), {"schema_version": 1, "activities": expected})
         self.assertEqual(list(storage.DATA_DIR.iterdir()), [path])
         storage.save_activity_names([])
         self.assertEqual(storage.load_activity_names(), [])
+
+    def test_recorded_routine_and_typed_labels_are_written_lowercase_with_underscores(self):
+        from app.ui.learned_har import parse_labels
+        from har.catalogue import default_catalogue
+        from har.routines import validate_plan
+        from har.runtime import set_recording_labels
+
+        ctx = AppContext(window=None)
+        ctx.house_state.values["har_recording"] = {"session": self.session(), "labels": None}
+        set_recording_labels(ctx, ["Returning home", "returning_home", "Watching TV"])
+        self.assertEqual(ctx.house_state.values["har_recording"]["labels"], ["returning_home", "watching_tv"])
+        self.assertEqual(parse_labels("Leaving Home, leaving-home, cooking"), ["leaving_home", "cooking"])
+        plan = validate_plan({"schema_version": 1, "name": "Day", "periods": [
+            {"start": "08:00", "end": "09:00", "mode": "use", "category": "Device_Cooking",
+             "labels": ["Washing dishes", "washing_dishes"]}]}, default_catalogue())
+        self.assertEqual(plan["periods"][0]["labels"], ["washing_dishes"])
+        for name in ("   ", "_ - _", "a,b"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                storage.normalize_activity_name(name)
 
     def test_invalid_activity_names_do_not_replace_the_saved_registry(self):
         path = storage.save_activity_names(["cooking"])
@@ -251,8 +270,9 @@ class CategoryStorageTests(unittest.TestCase):
         path = storage.save_activity_names(["custom activity"])
         originals = {p: p.read_bytes() for p in (session_path, model_path)}
 
+        # "Cooking" from the legacy model is the same activity as "cooking".
         self.assertEqual(storage.load_activity_names(migrate_legacy=True),
-                         ["custom activity", "cooking", "talking", "reading", "Cooking"])
+                         ["custom_activity", "cooking", "talking", "reading"])
         self.assertTrue(storage.read_json(path)["legacy_names_imported"])
         self.assertEqual({p: p.read_bytes() for p in originals}, originals)
 
@@ -261,7 +281,7 @@ class CategoryStorageTests(unittest.TestCase):
             storage.register_activity_names(["new activity"])
             storage.save_activity_names(storage.load_activity_names())
             self.assertEqual(storage.load_activity_names(migrate_legacy=True),
-                             ["custom activity", "cooking", "talking", "reading", "Cooking", "new activity"])
+                             ["custom_activity", "cooking", "talking", "reading", "new_activity"])
 
     def test_activity_panel_reads_only_registry_after_initial_import(self):
         from app.ui.training_panel import TrainingPanel
@@ -275,7 +295,7 @@ class CategoryStorageTests(unittest.TestCase):
             panel.load_activities()
             panel.load_activities()
         names = panel._ensure_activities.call_args.args[0]
-        self.assertIn("custom activity", names)
+        self.assertIn("custom_activity", names)
         self.assertIn("cooking", names)
         self.assertEqual(len(names), 13)
 
@@ -289,7 +309,7 @@ class CategoryStorageTests(unittest.TestCase):
                 storage.load_activity_names(migrate_legacy=True)
         self.assertEqual(path.read_bytes(), before)
         self.assertEqual(storage.load_activity_names(migrate_legacy=True),
-                         ["custom activity", "cooking", "talking"])
+                         ["custom_activity", "cooking", "talking"])
 
     def test_session_and_model_saves_register_labels_without_scanning_other_files(self):
         storage.load_activity_names(migrate_legacy=True)
@@ -325,14 +345,14 @@ class CategoryStorageTests(unittest.TestCase):
         self.assertEqual(finish_recording(ctx.house_state), path)
         self.assertNotIn("har_recording", ctx.house_state.values)
         self.assertEqual(storage.read_json(path), session)
-        self.assertIn("new activity", storage.load_activity_names())
+        self.assertIn("new_activity", storage.load_activity_names())
 
     def test_concurrent_activity_additions_preserve_all_names_and_import_marker(self):
         storage.load_activity_names(migrate_legacy=True)
         names = [f"custom activity {index}" for index in range(24)]
         with ThreadPoolExecutor(max_workers=4) as workers:
             list(workers.map(lambda name: storage.register_activity_names([name]), names))
-        self.assertEqual(set(storage.load_activity_names()), set(names))
+        self.assertEqual(set(storage.load_activity_names()), {name.replace(" ", "_") for name in names})
         self.assertTrue(storage.read_json(storage.DATA_DIR / "activities.json")["legacy_names_imported"])
 
     def test_corrupt_activity_registry_is_reported_without_rewriting_it(self):
