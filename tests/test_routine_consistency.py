@@ -202,7 +202,7 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual((loaded["name"], loaded["settings"]), ("Andrea", profiles.DEFAULT_SETTINGS))
 
     def test_rows_are_split_at_midnight_and_saved_atomically(self):
-        rows = self.rows("house-a", ("sleeping", "2026-01-05 23:00:30.5", "2026-01-06 07:00"))
+        rows = self.rows("house-a", ("sleeping", "2026-01-05 23:00:30.500", "2026-01-06 07:00"))
         self.assertEqual([(r["start"].isoformat(" "), r["end"].isoformat(" ")) for r in rows],
                          [("2026-01-05 23:00:30", "2026-01-06 00:00:00"),
                           ("2026-01-06 00:00:00", "2026-01-06 07:00:00")])
