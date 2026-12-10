@@ -115,8 +115,8 @@ class TrainingPanel:
     def load_activities(self):
         names = [
             "cooking", "eating", "relaxing", "sleeping", "working", "cleaning",
-            "laundry", "washing dishes", "using the bathroom", "showering",
-            "leaving home", "returning home", *storage.load_activity_names(migrate_legacy=True),
+            "doing_laundry", "washing_dishes", "toileting", "showering",
+            "leaving_home", "returning_home", *storage.load_activity_names(migrate_legacy=True),
         ]
         self._ensure_activities(names)
 
@@ -254,7 +254,7 @@ class TrainingPanel:
         self.name_entry.focus_set()
 
     def add_activity(self):
-        name = self.new_activity.get().strip()
+        name = storage.normalize_activity_name(self.new_activity.get())
         storage.register_activity_names([name])
         self._ensure_activities([name])
         self.new_activity.set("")

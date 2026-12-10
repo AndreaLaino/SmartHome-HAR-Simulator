@@ -19,7 +19,9 @@ from app.ui.theme import apply_theme_tree
 
 
 def parse_labels(value: str) -> list[str]:
-    return list(dict.fromkeys(item.strip() for item in value.split(",") if item.strip()))
+    from har import storage
+
+    return list(dict.fromkeys(storage.normalize_activity_name(item) for item in value.split(",") if item.strip()))
 
 
 def suggested_model_name(house_label, house_id, *, now=None):
@@ -105,6 +107,24 @@ def _objects(ctx):
     from sensor import sensors
 
     return [("device", item) for item in devices] + [("sensor", item) for item in sensors]
+
+
+def activate_model_in_house(ctx, model_id):
+    """Activate a saved model in the open house; returns house categories the model does not use."""
+    from har import catalogue as catalogue_api, storage
+    from har.learning import validate_model
+
+    model = validate_model(storage.load_model(model_id))
+    current = catalogue_api.load_catalogue()
+    catalogue_api.validate_catalogue_compatibility(model["catalogue"], current)
+    extra = set()
+    for kind, obj in _objects(ctx):
+        for category in catalogue_api.categories_for(obj, kind, current):
+            resolved = catalogue_api.category_name(category, kind, model["catalogue"])
+            if resolved not in model["catalogue"][f"{kind}_categories"]:
+                extra.add(category)
+    _config(ctx)["model_id"] = model_id
+    return extra
 
 
 def _session_house(session):
@@ -821,20 +841,10 @@ class LearnedHARWindow:
         self._run_worker(job, success)
 
     def activate_model(self):
-        from har.learning import validate_model
         model_id = self.model_choices.get(self.model.get())
         if not model_id:
             raise ValueError("Select a saved model first.")
-        model = validate_model(self.storage.load_model(model_id))
-        catalogue = self.catalogue_api.load_catalogue()
-        self.catalogue_api.validate_catalogue_compatibility(model["catalogue"], catalogue)
-        extra = set()
-        for kind, obj in _objects(self.ctx):
-            for category in self.catalogue_api.categories_for(obj, kind, catalogue):
-                resolved = self.catalogue_api.category_name(category, kind, model["catalogue"])
-                if resolved not in model["catalogue"][f"{kind}_categories"]:
-                    extra.add(category)
-        _config(self.ctx)["model_id"] = model_id
+        extra = activate_model_in_house(self.ctx, model_id)
         self._update_model_status()
         text = "Learned model activated. Run the simulation; save the scenario to keep this selection."
         if extra:

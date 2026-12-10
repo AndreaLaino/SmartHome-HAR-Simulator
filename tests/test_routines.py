@@ -549,7 +549,7 @@ class GeminiRoutineTests(unittest.TestCase):
                     suggest_plan("A day", runtime, default_catalogue(), api_key="SECRET")
                 post.assert_not_called()
 
-    def test_new_activity_policy_preserves_existing_labels_and_returns_ordered_new_names(self):
+    def test_new_activity_policy_normalizes_labels_and_returns_ordered_new_names(self):
         from har.routine_llm import validate_activity_policy
 
         value = plan()
@@ -557,8 +557,9 @@ class GeminiRoutineTests(unittest.TestCase):
         value["periods"][2]["labels"] = ["reading", "baking bread"]
         prepared = validate_plan(value, default_catalogue())
         original = deepcopy(prepared)
+        self.assertEqual(prepared["periods"][0]["labels"], ["cucinare", "baking_bread"])
         self.assertEqual(validate_activity_policy(prepared, ["cucinare", "relaxing"]),
-                         ["baking bread", "reading"])
+                         ["baking_bread", "reading"])
         self.assertEqual(prepared, original)
         self.assertEqual(validate_activity_policy(prepared,
             ["cucinare", "relaxing", "baking bread", "reading"], allow_new_activities=False), [])
@@ -576,7 +577,7 @@ class GeminiRoutineTests(unittest.TestCase):
                 patch("har.storage.register_activity_names") as register:
             result = suggest_plan("Bake bread with the oven.", scene(), default_catalogue(), api_key="SECRET",
                                   activity_names=["cooking"], allow_new_activities=True)
-        self.assertEqual(result["plan"]["periods"][0]["labels"], ["baking bread"])
+        self.assertEqual(result["plan"]["periods"][0]["labels"], ["baking_bread"])
         self.assertNotIn("SECRET", json.dumps(result))
         register.assert_not_called()
         post.assert_called_once()

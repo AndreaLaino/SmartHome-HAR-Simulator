@@ -67,14 +67,22 @@ def read_json(path: str | Path) -> dict:
     return data
 
 
+def normalize_activity_name(name: str) -> str:
+    """Write activity names in lowercase with underscores: "Returning home" -> "returning_home"."""
+    if not isinstance(name, str) or any(char in name for char in ",\r\n"):
+        raise ValueError("Provide one nonempty activity name without commas or line breaks.")
+    result = re.sub(r"[\s_-]+", "_", name.strip().casefold()).strip("_")
+    if not result:
+        raise ValueError("Provide one nonempty activity name without commas or line breaks.")
+    return result
+
+
 def _activity_names(names) -> list[str]:
     if not isinstance(names, list):
         raise ValueError("Activity names must be a list.")
     result = []
     for name in names:
-        if not isinstance(name, str) or not name.strip() or any(char in name for char in ",\r\n"):
-            raise ValueError("Provide one nonempty activity name without commas or line breaks.")
-        name = name.strip()
+        name = normalize_activity_name(name)
         if name not in result:
             result.append(name)
     return result
@@ -151,6 +159,9 @@ def validate_house_config(config: dict) -> dict:
     if result.get("model_id") is not None:
         safe_identifier(result["model_id"])
     result.setdefault("model_id", None)
+    # The person profile living in the house is optional; older scenes have none.
+    if result.get("profile_id") is not None:
+        safe_identifier(result["profile_id"])
     json.dumps(result, allow_nan=False)
     return result
 

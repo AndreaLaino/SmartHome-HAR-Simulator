@@ -132,7 +132,7 @@ def set_recording_labels(ctx, labels):
         return
     if not isinstance(labels, list) or any(not isinstance(label, str) or not label.strip() for label in labels):
         raise ValueError("Provide activity names, or use an empty list for no activity.")
-    recording["labels"] = sorted({label.strip() for label in labels})
+    recording["labels"] = sorted({storage.normalize_activity_name(label) for label in labels})
 
 
 def finish_recording(house_state):

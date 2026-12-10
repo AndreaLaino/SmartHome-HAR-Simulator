@@ -76,7 +76,7 @@ def validate_plan(plan, catalogue):
                        or any(char in label for char in ",\r\n") for label in labels)):
             raise ValueError(f"Period {index}: labels must be null or a list of activity names.")
         if labels is not None:
-            period["labels"] = list(dict.fromkeys(label.strip() for label in labels))
+            period["labels"] = list(dict.fromkeys(storage.normalize_activity_name(label) for label in labels))
         else:
             period["labels"] = None
         if period["mode"] == "unknown" and period["labels"] is not None:

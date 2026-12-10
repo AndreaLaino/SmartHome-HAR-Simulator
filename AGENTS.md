@@ -8,7 +8,10 @@ instructions and experiment results in the relevant documentation.
 
 - Use the user's language and explain changes in plain, professional terms.
 - Keep all application-owned interface text, examples, generated explanations,
-  and export names in English. Preserve user-entered names, labels, and data.
+  and export names in English. Preserve user-entered names, labels, and data,
+  except that new activity labels are written in lowercase with underscores
+  (`Returning home` becomes `returning_home`) wherever they are entered or
+  imported; saved recordings and models are not rewritten.
   LLM routine descriptions may be entered in English, Italian, or both.
 - Verify both the user's assumptions and your own claims against the code or
   test results. Explain disagreements; do not agree without checking.
@@ -86,9 +89,10 @@ reorganizing it as part of an unrelated task.
 | Consumption-cycle pipeline | `LLM/smartmeter/common/cycle_pipeline.py`, `LLM/smartmeter/common/params.py`: extraction, DTW/clustering, K selection, representative cycles, and profile artifacts, invoked through the simulator controller. |
 | Profile UI and interpretation | `app/controllers/llm_smartmeter.py`: pipeline orchestration, partial-cycle completion, runtime profile selection, and archives; `LLM/smartmeter/common/llm_interpreter.py`: optional LLM descriptions. |
 | Learned HAR | `har/catalogue.py`, `har/features.py`, `har/learning.py`: shared categories, temporal features, supervised models, and evaluation. |
-| HAR runtime and UI | `har/runtime.py`, `har/storage.py`, `activity.py`, `app/ui/learned_har.py`, `app/ui/training_panel.py`: observations, recording, persistence, inference, activity intervals, configuration UI, and quick activity recording below the map. |
+| HAR runtime and UI | `har/runtime.py`, `har/storage.py`, `activity.py`, `app/ui/learned_har.py`, `app/ui/training_panel.py`, `app/ui/house_setup.py`: observations, recording, persistence, inference, activity intervals, configuration UI, quick activity recording below the map, and the house's model/person choice. |
+| Routine consistency | `har/consistency.py`, `har/profiles.py`, `app/ui/routine_consistency.py`: same-weekday routine regularity of person profiles, whose activity history spans houses; not model accuracy. |
 | HAR examples | `har/demo.py`, `examples/learned_har/`: explicit synthetic demo and example houses. |
-| Standalone utilities | `scripts/convert_item_power_to_smartmeter.py` converts input data; `irrigation_controller.py` is an independent irrigation example with placeholder hardware. |
+| Standalone utilities | `scripts/convert_item_power_to_smartmeter.py` converts input data; `scripts/convert_casas_to_activity_log.py` converts CASAS activity annotations for routine consistency; `irrigation_controller.py` is an independent irrigation example with placeholder hardware. |
 | Dependencies and validation | `pyproject.toml`, `tests/`, `TESTING.md`, `.github/workflows/tests.yml`: packaging, dependencies, regression tests, coverage, and cross-platform CI. |
 
 Read `README.md` for setup and user workflows and `TESTING.md` for checks.
