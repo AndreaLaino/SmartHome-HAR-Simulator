@@ -453,18 +453,21 @@ def build_home_ui(ctx: AppContext):
     timer_frame.pack(fill=tk.BOTH, expand=True)
     ctx.timer_frame = timer_frame
 
-    from app.ui.house_setup import build_house_setup
+    from app.ui.house_setup import build_house_setup, build_routine_now
 
     build_house_setup(ctx, right_container).frame.pack(side=tk.TOP, fill=tk.X, padx=16, pady=(0, 4))
 
-    # Recognized activities and routine consistency use the remaining space.
+    # Recognized activities fill the space below the routine panel. They are
+    # packed first so that, when the column is short, the routine panel shrinks
+    # instead of the predictions.
     activity_container = set_theme_role(
         tk.Frame(right_container, bg="lightgrey", width=400, height=150),
         "panel",
     )
-    activity_container.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=2)
+    activity_container.pack(side=tk.BOTTOM, fill=tk.BOTH, expand=True, padx=10, pady=2)
     activity_container.pack_propagate(False)
     ctx.activity_frame = activity_container
+    build_routine_now(ctx, right_container).frame.pack(side=tk.TOP, fill=tk.X, padx=16, pady=(0, 4))
 
     menu_bar = Menu(ctx.window)
     ctx.window.config(menu=menu_bar)

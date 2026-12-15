@@ -205,6 +205,9 @@ routines. Overnight restrictions use two periods split at midnight. **Preview**
 shows which periods impose limits. Conflicting explicit limits require correction.
 Set **Start hour** in Manual before starting a fresh simulation. Recognition uses
 that displayed time, including midnight rollover, separately from elapsed time.
+**Start Date** (`YYYY-MM-DD`, today by default) sets the simulated date and so the
+weekday used by routine consistency; Reset and later Manual sessions in the same
+run keep the entered date.
 The generator adds time-matched inactive examples. For metered appliances it
 includes presence near the switched-off appliance and, where a PIR can detect
 presence elsewhere, a powered appliance with the occupant elsewhere.
@@ -388,13 +391,28 @@ start and the median start shift. This is routine regularity, not model accuracy
 no model, sensor reading or LLM is used. **Show** limits the results to one house
 of the profile; **Recompute** applies a new tolerance. The all-houses report is
 saved as `har_data/profiles/<profileID>/consistency.json`; reports saved per
-house by earlier versions are kept but no longer used. During Manual simulation
-in a house with a person, the activity line then adds that person's consistency
-for the simulated weekday and marks
-each recognized activity as usual (within the tolerance on at least half of
-those days), occasional or unusual at that time, listing
-activities that usually happen then but were not recognized. The model may
-already use routine time, so it tends to agree with the usual routine.
+house by earlier versions are kept but no longer used.
+
+**Routine now**, below House setup, compares a Manual simulation with the usual
+routine of the house's person on the simulated weekday. Each minute it lists the
+activities usual at that time with the share of those weekdays on which they
+happen within the tolerance (shares need not add up to 100%), the most likely
+activity now and the next one that becomes usual later that day with its usual
+start time (the minute when it happens on at least half of those weekdays).
+Each recognized activity is marked usual (within the tolerance on at least half
+of those days), occasional or unusual at that time. **Session consistency**
+starts at 100 when a Manual session starts and is compared minute by minute like
+a day in the report, weighted by time: a recognized activity matches when it is
+usual then, and a usual activity matches when it is recognized within the
+tolerance, so a usual activity counts only once the tolerance has passed and a
+slightly late start is not penalized. Minutes with an uncertain prediction are
+not compared, and minutes when nothing happens and nothing is usual do not count.
+The panel compares the Random Forest predictions with the routine; it never
+changes recognition. The model may already use routine time, so it tends to
+agree with the usual routine; with generated days, the routine is the one the
+days were generated from. Reports saved by earlier versions show the next
+activity at the start of its usual window shifted by the tolerance; **Recompute**
+saves the exact usual start times.
 
 **Training > Compare houses…** opens a separate window with two saved CSV scenarios
 or recorded scene snapshots and one saved model. It can be used without opening

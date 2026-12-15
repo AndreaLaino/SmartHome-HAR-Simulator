@@ -78,10 +78,11 @@ def process_activities(
             })
         except (OSError, ValueError) as error:
             logger.warning("Unable to save HAR comparison: %s", error)
-    _attach_routine_context(result, runtime_sources, timer_app_instance, now)
-    detected = result.get("activities", []) if (
-        result.get("status") == "partial" or (result.get("status") == "ready" and not result.get("abstained"))
-    ) else []
+    confirmed = result.get("status") == "partial" or (
+        result.get("status") == "ready" and not result.get("abstained"))
+    detected = result.get("activities", []) if confirmed else []
+    _attach_routine_context(result, runtime_sources, timer_app_instance, now, state,
+                            detected if confirmed else None)
     update_activity_state(now, detected, state, log_state, log_time=_dated(timer_app_instance, now))
     if activity_label is not None:
         show = getattr(type(activity_label), "show_prediction", None)
@@ -101,12 +102,18 @@ def _dated(timer_app_instance, clock):
     return f"{date} {clock}"
 
 
-def _attach_routine_context(result, runtime_sources, timer_app_instance, now):
-    """Add the person profile's weekly-routine context for the simulated weekday and time."""
+def _attach_routine_context(result, runtime_sources, timer_app_instance, now, state=None, recognized=None):
+    """Add the person profile's routine at the simulated weekday and time, and score this session.
+
+    The routine is only compared with the recognized activities; it never changes
+    the recognition. recognized is None when the prediction is uncertain.
+    """
     profile_id = (runtime_sources.get("har_config") or {}).get("profile_id")
     if not profile_id:
         return
-    from har.consistency import live_context
+    from datetime import timedelta
+
+    from har.consistency import LiveConsistency, live_context, usual_activities
     from har.profiles import load_report
     from har.temporal import clock_seconds
 
@@ -118,17 +125,22 @@ def _attach_routine_context(result, runtime_sources, timer_app_instance, now):
         clock = clock_seconds(now)
     except (AttributeError, TypeError, ValueError):
         return
-    context = live_context(report, weekday, clock)
-    result["routine"] = context
-    for child in (result.get("comparisons") or {}).values():
-        child["routine"] = context
-
-
-def _routine_line(result, activities):
-    from har.consistency import format_live_line
-
-    line = format_live_line(result.get("routine"), activities)
-    return f"\n{line}" if line else ""
+    result["routine"] = live_context(report, weekday, clock)
+    result["routine_recognized"] = None if recognized is None else sorted(recognized)
+    start = getattr(timer_app_instance, "simulated_start_time", None)
+    elapsed = getattr(timer_app_instance, "elapsed_time", None)
+    if state is None or not isinstance(start, datetime) or elapsed is None:
+        return
+    tolerance = report.get("tolerance_minutes", 0)
+    key = (profile_id, tolerance, start)
+    session = state.get("routine_session")
+    if not session or session["key"] != key:
+        # A new person, tolerance or simulation start restarts the session score.
+        session = state["routine_session"] = {"key": key, "scorer": LiveConsistency(tolerance)}
+    scorer = session["scorer"]
+    scorer.observe(int(elapsed.total_seconds()), recognized,
+                   lambda minute: usual_activities(report, start + timedelta(minutes=minute)))
+    result["routine_session"] = scorer.summary()
 
 
 def reset_activity_display(activity_label):
@@ -159,14 +171,14 @@ def _learned_activity_text(result):
                 text += "\nSimulated clock unavailable."
             if result.get("time_excluded_activities"):
                 text += "\nOutside allowed time: " + ", ".join(result["time_excluded_activities"])
-        return text + _routine_line(result, result["activities"])
+        return text
     if status == "ready" and not result.get("abstained"):
         activities = ", ".join(sorted(result.get("activities", []))) or "None"
         text = "Activities (ML): " + activities
         confidence = result.get("confidence")
         if confidence is not None:
             text += f"\nModel confidence: {confidence:.0%} (uncalibrated)"
-        return text + _routine_line(result, result.get("activities", []))
+        return text
     if status == "no_model":
         return "Activity recognition: no trained model · record labelled examples and train a model"
     if status == "uncertain" or (result.get("abstained") and status != "error"):

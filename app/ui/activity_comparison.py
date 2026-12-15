@@ -15,6 +15,7 @@ class ActivityComparisonLabel(tk.Label):
                        for name in ("Random Forest", "Gradient Boosting")]
         for column, title in enumerate(self.titles):
             title.grid(row=0, column=column, sticky="ew", pady=(0, 5))
+        self.routine_panel = None  # live routine comparison of the house's person, when shown
         super().__init__(self.columns, text="Activity: None", font=("Helvetica", 11),
                          wraplength=180, justify=tk.LEFT, anchor="nw")
         self.secondary = tk.Label(self.columns, text="Activity: None", font=("Helvetica", 11),
@@ -60,8 +61,14 @@ class ActivityComparisonLabel(tk.Label):
         self.configure(text=left)
         self.secondary.configure(text=right)
         self._schedule_fit()
+        routine = getattr(self, "routine_panel", None)
+        if routine is not None:
+            routine.show(result)
 
     def reset_prediction(self):
         self.configure(text="Activity: None")
         self.secondary.configure(text="Activity: None")
         self._schedule_fit()
+        routine = getattr(self, "routine_panel", None)
+        if routine is not None:
+            routine.reset()

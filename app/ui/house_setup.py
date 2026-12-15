@@ -109,6 +109,11 @@ class HouseSetupPanel:
             lines.append("Choose the person living here to see their routine consistency.")
         self.status.set("\n".join(lines))
         self._shown = (self._signature(), self._report_stamp(profile_id))
+        routine = getattr(self.ctx, "_routine_now", None)
+        timer = getattr(self.ctx, "timer_app_instance", None)
+        if routine is not None and not getattr(timer, "is_running", False):
+            # A running simulation updates the routine panel with each prediction.
+            routine.reset()
 
     def _report_stamp(self, profile_id):
         from har.profiles import report_path
@@ -181,4 +186,62 @@ class HouseSetupPanel:
 def build_house_setup(ctx, parent):
     panel = HouseSetupPanel(ctx, parent)
     ctx._house_setup = panel
+    return panel
+
+
+class RoutineNowPanel:
+    """Live comparison of the simulation with the usual routine of the house's person.
+
+    It shows the routine expected now and next, the recognized activities and the
+    session consistency. It only displays the comparison; recognition never uses it.
+    """
+
+    IDLE = "Routine comparison appears while Manual simulation runs."
+
+    def __init__(self, ctx, parent):
+        self.ctx = ctx
+        self.frame = set_theme_role(tk.LabelFrame(
+            parent, text="Routine now", bg="lightgrey", fg="black", font=("Helvetica", 11, "bold"),
+            padx=10, pady=6, bd=1, relief=tk.GROOVE), "panel")
+        self.text = tk.StringVar(master=ctx.window)
+        self.label = set_theme_role(tk.Label(self.frame, textvariable=self.text, bg="lightgrey", fg="black",
+                                             font=("Helvetica", 10), wraplength=360, justify="left", anchor="w"),
+                                    "panel")
+        self.label.pack(fill=tk.X)
+        self.frame.bind("<Configure>", self._resize)
+        self.reset()
+
+    def _resize(self, event):
+        width = max(120, event.width - 24)
+        if int(self.label.cget("wraplength")) != width:
+            self.label.configure(wraplength=width)
+
+    def _missing_text(self):
+        from har.profiles import load_report
+
+        config = getattr(self.ctx, "har_config", None)
+        profile_id = config.get("profile_id") if isinstance(config, dict) else None
+        if not profile_id:
+            return "Choose the person living here in House setup to compare with their routine."
+        if load_report(profile_id) is None:
+            return "No routine history for this person yet: use Routine… in House setup to add days."
+        return self.IDLE
+
+    def show(self, result):
+        from har.consistency import format_routine_panel
+
+        text = format_routine_panel(result.get("routine"), result.get("routine_recognized"),
+                                    result.get("routine_session")) if result else None
+        self.text.set(text or self._missing_text())
+
+    def reset(self):
+        try:
+            self.text.set(self._missing_text())
+        except (OSError, ValueError, TypeError):
+            self.text.set(self.IDLE)
+
+
+def build_routine_now(ctx, parent):
+    panel = RoutineNowPanel(ctx, parent)
+    ctx._routine_now = panel
     return panel

@@ -299,11 +299,20 @@ class TkSmokeTests(unittest.TestCase):
             widget.configure(font=("Helvetica", 14))
         result = {"status": "ready", "activities": ["eating", "relaxing"],
                   "activity_confidences": {"eating": .8, "relaxing": .95}}
+        # The live routine panel shows all its lines, as during a simulation of a
+        # house whose person has a routine history.
+        routine_context = {
+            "weekday": "Monday", "clock": "18:30", "profile": "Test person", "days": 4, "consistency": .78,
+            "tolerance_minutes": 15, "shares": {"relaxing": .75, "cooking": .5, "eating": .25},
+            "most_likely": {"activity": "relaxing", "share": .75},
+            "next": {"activity": "sleeping", "start": "22:45", "share": .75}}
         for panel_width in (420, 320):
             with self.subTest(panel_width=panel_width):
                 panel = self.ctx.activity_frame
                 panel.master.configure(width=panel_width)
-                label.show_prediction({"comparisons": {"random_forest": result, "gradient_boosting": result}})
+                label.show_prediction({"comparisons": {"random_forest": result, "gradient_boosting": result},
+                                       "routine": routine_context, "routine_recognized": ["eating", "relaxing"],
+                                       "routine_session": {"score": 82, "minutes": 240}})
                 self.pump()
                 self.assertTrue(panel.winfo_ismapped())
                 for widget in (label, label.secondary):
@@ -315,6 +324,10 @@ class TkSmokeTests(unittest.TestCase):
                 self.assertGreater(timer.winfo_height(), 0)
                 self.assertLessEqual(timer.winfo_y() + timer.winfo_height(), panel.winfo_y())
                 self.assertLessEqual(panel.winfo_y() + panel.winfo_height(), panel.master.winfo_height())
+                # The routine panel stays between House setup and the predictions.
+                routine = self.ctx._routine_now.frame
+                self.assertIn("Session consistency: 82/100", self.ctx._routine_now.text.get())
+                self.assertLessEqual(routine.winfo_y() + routine.winfo_height(), panel.winfo_y())
 
     def test_routine_generator_simplified_controls_and_automatic_preview_reject_stale_invalid_json(self):
         from app.ui.routine_generator import open_routine_generator
@@ -494,6 +507,47 @@ class TkSmokeTests(unittest.TestCase):
         self.pump()
         self.assertTrue(routine._closed)
         self.assertIsNone(self.ctx._routine_generator_window)
+
+    def test_routine_now_panel_follows_the_start_date_and_resets_with_manual(self):
+        from har import profiles
+        from har.consistency import consistency_report
+
+        self.load_home()
+        panel = self.ctx._routine_now
+        self.assertIn("Choose the person living here", panel.text.get())
+        profile = profiles.create_profile("Andrea")
+        days = [{"label": "day", "weekday": 0, "intervals": [("cooking", 660, 720)]} for _ in range(3)]
+        profiles.save_report(profile["profile_id"], "Andrea", consistency_report(days))
+        self.ctx.har_config["profile_id"] = profile["profile_id"]
+        self.ctx._house_setup.refresh()
+        self.assertEqual(panel.text.get(), panel.IDLE)
+
+        self.ctx.simulation_menu.invoke("Manual")
+        self.pump()
+        timer = self.ctx.timer_app_instance
+        self.assertIs(self.ctx.activity_label.routine_panel, panel)
+        timer.start_hour_entry.delete(0, tk.END)
+        timer.start_hour_entry.insert(0, "10:00")
+        timer.start_date_entry.delete(0, tk.END)
+        timer.start_date_entry.insert(0, "2026-01-05")  # a Monday
+        timer.start_stop_button.invoke()
+        self.pump()
+        timer.advance_button.invoke()
+        self.pump()
+        text = panel.text.get()
+        self.assertIn("Andrea · Monday 10:15", text)
+        self.assertIn("Next likely: cooking at 11:00 (100% of Mondays)", text)
+        self.assertIn("Session consistency: 100/100", text)
+        self.assertLessEqual(panel.label.winfo_reqwidth(), panel.frame.winfo_width())
+
+        timer.reset_button.invoke()
+        self.pump()
+        self.window.after(150)
+        self.pump()
+        self.assertEqual(panel.text.get(), panel.IDLE)
+        self.ctx.simulation_menu.invoke("Manual")
+        self.pump()
+        self.assertEqual(self.ctx.timer_app_instance.start_date_entry.get(), "2026-01-05")
 
     def test_person_profile_days_are_generated_merged_and_shown_in_house_setup(self):
         from app.ui.routine_consistency import open_routine_consistency
