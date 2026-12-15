@@ -299,11 +299,20 @@ class TkSmokeTests(unittest.TestCase):
             widget.configure(font=("Helvetica", 14))
         result = {"status": "ready", "activities": ["eating", "relaxing"],
                   "activity_confidences": {"eating": .8, "relaxing": .95}}
+        # The live routine panel shows all its lines, as during a simulation of a
+        # house whose person has a routine history.
+        routine_context = {
+            "weekday": "Monday", "clock": "18:30", "profile": "Test person", "days": 4, "consistency": .78,
+            "tolerance_minutes": 15, "shares": {"relaxing": .75, "cooking": .5, "eating": .25},
+            "most_likely": {"activity": "relaxing", "share": .75},
+            "next": {"activity": "sleeping", "start": "22:45", "share": .75}}
         for panel_width in (420, 320):
             with self.subTest(panel_width=panel_width):
                 panel = self.ctx.activity_frame
                 panel.master.configure(width=panel_width)
-                label.show_prediction({"comparisons": {"random_forest": result, "gradient_boosting": result}})
+                label.show_prediction({"comparisons": {"random_forest": result, "gradient_boosting": result},
+                                       "routine": routine_context, "routine_recognized": ["eating", "relaxing"],
+                                       "routine_session": {"score": 82, "minutes": 240}})
                 self.pump()
                 self.assertTrue(panel.winfo_ismapped())
                 for widget in (label, label.secondary):
@@ -315,6 +324,10 @@ class TkSmokeTests(unittest.TestCase):
                 self.assertGreater(timer.winfo_height(), 0)
                 self.assertLessEqual(timer.winfo_y() + timer.winfo_height(), panel.winfo_y())
                 self.assertLessEqual(panel.winfo_y() + panel.winfo_height(), panel.master.winfo_height())
+                # The routine panel stays between House setup and the predictions.
+                routine = self.ctx._routine_now.frame
+                self.assertIn("Session consistency: 82/100", self.ctx._routine_now.text.get())
+                self.assertLessEqual(routine.winfo_y() + routine.winfo_height(), panel.winfo_y())
 
     def test_routine_generator_simplified_controls_and_automatic_preview_reject_stale_invalid_json(self):
         from app.ui.routine_generator import open_routine_generator

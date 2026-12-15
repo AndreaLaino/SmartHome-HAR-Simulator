@@ -54,42 +54,45 @@ class TimerApp:
         )
         self.label.grid(row=0, column=0, columnspan=2, pady=(10, 6), padx=5, sticky="ew")
 
-        # Input for start time
+        # Start time and simulated start date share one row, so the timer keeps
+        # its height; the date sets the weekday used by the person's routine.
+        start_frame = tk.Frame(self.timer_frame, bg="lightgrey")
+        start_frame.grid(row=1, column=0, columnspan=2, pady=4, padx=12, sticky="ew")
+        start_frame.columnconfigure((1, 3), weight=1)
         self.start_hour_label = tk.Label(
-            self.timer_frame,
-            text="Start Hour (HH:MM):",
+            start_frame,
+            text="Start (HH:MM):",
             font=("Helvetica", 11),
             bg="lightgrey",
         )
-        self.start_hour_label.grid(row=1, column=0, pady=4, padx=(12, 4), sticky="e")
+        self.start_hour_label.grid(row=0, column=0, padx=(0, 4), sticky="e")
 
-        self.start_hour_entry = tk.Entry(self.timer_frame, font=("Helvetica", 12), width=8, justify="center")
-        self.start_hour_entry.grid(row=1, column=1, pady=4, padx=(4, 12), ipady=3, sticky="ew")
+        self.start_hour_entry = tk.Entry(start_frame, font=("Helvetica", 12), width=6, justify="center")
+        self.start_hour_entry.grid(row=0, column=1, padx=(0, 8), ipady=3, sticky="ew")
 
         self.start_hour_entry.insert(0, initial_start_hour)
 
-        # Simulated start date: it sets the weekday used by the person's routine.
         self.start_date_label = tk.Label(
-            self.timer_frame,
-            text="Start Date (YYYY-MM-DD):",
+            start_frame,
+            text="Date:",
             font=("Helvetica", 11),
             bg="lightgrey",
         )
-        self.start_date_label.grid(row=2, column=0, pady=4, padx=(12, 4), sticky="e")
-        self.start_date_entry = tk.Entry(self.timer_frame, font=("Helvetica", 12), width=10, justify="center")
-        self.start_date_entry.grid(row=2, column=1, pady=4, padx=(4, 12), ipady=3, sticky="ew")
+        self.start_date_label.grid(row=0, column=2, padx=(0, 4), sticky="e")
+        self.start_date_entry = tk.Entry(start_frame, font=("Helvetica", 12), width=10, justify="center")
+        self.start_date_entry.grid(row=0, column=3, ipady=3, sticky="ew")
         self.start_date_entry.insert(0, self.current_date)
 
         # Start/Stop and Reset buttons
         self.start_stop_button = tk.Button(self.timer_frame, text="Start", font=("Helvetica", 12, "bold"), command=self.start_stop)
-        self.start_stop_button.grid(row=3, column=0, pady=4, padx=(12, 4), sticky="ew", ipady=4)
+        self.start_stop_button.grid(row=2, column=0, pady=4, padx=(12, 4), sticky="ew", ipady=4)
 
         self.reset_button = tk.Button(self.timer_frame, text="Reset", font=("Helvetica", 12), command=self.reset)
-        self.reset_button.grid(row=3, column=1, pady=4, padx=(4, 12), sticky="ew", ipady=4)
+        self.reset_button.grid(row=2, column=1, pady=4, padx=(4, 12), sticky="ew", ipady=4)
 
         # Speed controls
         speed_frame = tk.Frame(self.timer_frame, bg="lightgrey")
-        speed_frame.grid(row=4, column=0, columnspan=2, pady=4, padx=12, sticky="ew")
+        speed_frame.grid(row=3, column=0, columnspan=2, pady=4, padx=12, sticky="ew")
         speed_frame.columnconfigure((0, 1, 2, 3), weight=1)
 
         tk.Label(speed_frame, text="Speed", font=("Helvetica", 11), bg="lightgrey").grid(row=0, column=0, padx=4)
@@ -103,10 +106,10 @@ class TimerApp:
 
         # Advance buttons
         self.advance_button = tk.Button(self.timer_frame, text="Advance 15 min", font=("Helvetica", 11), command=self.advance_time)
-        self.advance_button.grid(row=5, column=0, pady=(4, 10), padx=(12, 4), sticky="ew", ipady=4)
+        self.advance_button.grid(row=4, column=0, pady=(4, 10), padx=(12, 4), sticky="ew", ipady=4)
 
         self.advance_hour_button = tk.Button(self.timer_frame, text="Advance 1 hour", font=("Helvetica", 11), command=self.advance_hour)
-        self.advance_hour_button.grid(row=5, column=1, pady=(4, 10), padx=(4, 12), sticky="ew", ipady=4)
+        self.advance_hour_button.grid(row=4, column=1, pady=(4, 10), padx=(4, 12), sticky="ew", ipady=4)
 
         self.update_timer()
 
