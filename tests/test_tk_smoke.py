@@ -495,6 +495,47 @@ class TkSmokeTests(unittest.TestCase):
         self.assertTrue(routine._closed)
         self.assertIsNone(self.ctx._routine_generator_window)
 
+    def test_routine_now_panel_follows_the_start_date_and_resets_with_manual(self):
+        from har import profiles
+        from har.consistency import consistency_report
+
+        self.load_home()
+        panel = self.ctx._routine_now
+        self.assertIn("Choose the person living here", panel.text.get())
+        profile = profiles.create_profile("Andrea")
+        days = [{"label": "day", "weekday": 0, "intervals": [("cooking", 660, 720)]} for _ in range(3)]
+        profiles.save_report(profile["profile_id"], "Andrea", consistency_report(days))
+        self.ctx.har_config["profile_id"] = profile["profile_id"]
+        self.ctx._house_setup.refresh()
+        self.assertEqual(panel.text.get(), panel.IDLE)
+
+        self.ctx.simulation_menu.invoke("Manual")
+        self.pump()
+        timer = self.ctx.timer_app_instance
+        self.assertIs(self.ctx.activity_label.routine_panel, panel)
+        timer.start_hour_entry.delete(0, tk.END)
+        timer.start_hour_entry.insert(0, "10:00")
+        timer.start_date_entry.delete(0, tk.END)
+        timer.start_date_entry.insert(0, "2026-01-05")  # a Monday
+        timer.start_stop_button.invoke()
+        self.pump()
+        timer.advance_button.invoke()
+        self.pump()
+        text = panel.text.get()
+        self.assertIn("Andrea · Monday 10:15", text)
+        self.assertIn("Next likely: cooking at 11:00 (100% of Mondays)", text)
+        self.assertIn("Session consistency: 100/100", text)
+        self.assertLessEqual(panel.label.winfo_reqwidth(), panel.frame.winfo_width())
+
+        timer.reset_button.invoke()
+        self.pump()
+        self.window.after(150)
+        self.pump()
+        self.assertEqual(panel.text.get(), panel.IDLE)
+        self.ctx.simulation_menu.invoke("Manual")
+        self.pump()
+        self.assertEqual(self.ctx.timer_app_instance.start_date_entry.get(), "2026-01-05")
+
     def test_person_profile_days_are_generated_merged_and_shown_in_house_setup(self):
         from app.ui.routine_consistency import open_routine_consistency
         from har import profiles

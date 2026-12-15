@@ -1,5 +1,6 @@
-"""Weekly routine consistency: same-weekday comparison, person profiles, imports and the live line."""
+"""Weekly routine consistency: same-weekday comparison, person profiles, imports and the live routine."""
 
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,8 +11,8 @@ from unittest.mock import patch
 from har import profiles, storage
 from har.catalogue import default_catalogue
 from har.consistency import (
-    WEEKDAYS, consistency_report, days_from_events, format_live_line, generate_events, import_activity_log,
-    live_context, read_casas_events, routine_status, validate_weekly_plan,
+    WEEKDAYS, LiveConsistency, consistency_report, days_from_events, format_routine_panel, generate_events,
+    import_activity_log, live_context, read_casas_events, routine_status, usual_activities, validate_weekly_plan,
 )
 
 MONDAY = date(2026, 1, 5)
@@ -114,7 +115,7 @@ class ConsistencyTests(unittest.TestCase):
         self.assertIsNone(rows["Wednesday"]["consistency"])
         self.assertEqual(report["overall"], 1)
         context = live_context(report, 2, 500 * 60)
-        self.assertEqual(format_live_line(context, []), "Routine consistency (Wed): not enough history")
+        self.assertIn("History consistency: not enough history", format_routine_panel(context, []))
 
     def test_generated_settings_are_validated(self):
         with self.assertRaises(ValueError):
@@ -272,28 +273,72 @@ class LiveLineTests(unittest.TestCase):
         self.assertEqual([routine_status(v) for v in (None, 0, .3, .5, 1)],
                          ["unusual", "unusual", "occasional", "usual", "usual"])
 
-    def test_live_line_marks_detected_and_expected_activities(self):
+    def test_panel_shows_usual_now_most_likely_next_and_recognized_activities(self):
         context = live_context(self.report, 0, 11 * 3600 + 50 * 60)
-        self.assertEqual(format_live_line(context, ["eating", "sleeping"]),
-                         f"Routine consistency (Mon): {self.report['weekdays'][0]['consistency']:.0%} over 3 weeks"
-                         " · eating now: occasional, sleeping now: unusual\nUsually at this time: cooking")
-        self.assertIsNone(format_live_line(None, ["cooking"]))
+        history = f"{self.report['weekdays'][0]['consistency']:.0%}"
+        self.assertEqual(format_routine_panel(context, ["eating", "sleeping"]).splitlines(), [
+            "this person · Monday 11:50",
+            "Usually now: cooking 67%, eating 33%",
+            "Most likely now: cooking (67% of Mondays)",
+            "Next likely: nothing else usual today",
+            "Recognized now: eating (occasional), sleeping (unusual)",
+            f"History consistency: {history} on Mondays over 3 weeks",
+            "% = Mondays with the activity within ±15 min; they need not add up to 100%."])
+        self.assertIn("Recognized now: uncertain", format_routine_panel(context, None))
+        self.assertIn("Session consistency: 80/100 over 12 compared min",
+                      format_routine_panel(context, [], {"score": 80, "minutes": 12}))
+        self.assertIsNone(format_routine_panel(None, ["cooking"]))
+        self.assertIn("No Tuesdays in the history yet.", format_routine_panel(live_context(self.report, 1, 0), []))
 
-    def test_profile_report_of_the_house_reaches_the_activity_text(self):
+    def test_next_likely_activity_uses_the_usual_start_time(self):
+        context = live_context(self.report, 0, 10 * 3600)
+        self.assertIsNone(context["most_likely"])
+        self.assertEqual(context["next"], {"activity": "cooking", "start": "11:00", "share": .6667})
+        # Inside the usual window the same occurrence is not "next".
+        self.assertIsNone(live_context(self.report, 0, 11 * 3600)["next"])
+        # Reports saved before exact presence shift the usual window by the tolerance.
+        old = deepcopy(self.report)
+        del old["profile"]["Monday"]["presence"]
+        self.assertEqual(live_context(old, 0, 10 * 3600)["next"]["start"], "11:00")
+
+    def test_report_keeps_exact_presence_beside_the_tolerant_share(self):
+        monday = self.report["profile"]["Monday"]
+        self.assertEqual((monday["presence"]["cooking"][659], monday["presence"]["cooking"][660]), (0, .6667))
+        self.assertEqual(monday["share"]["cooking"][645], .6667)
+        self.assertEqual(usual_activities(self.report, datetime(2026, 1, 5, 10, 50)), {"cooking"})
+        self.assertEqual(usual_activities(self.report, datetime(2026, 1, 6, 11, 0)), set())
+
+    def test_profile_routine_and_session_score_reach_the_result_but_not_the_model_text(self):
         import activity
 
         profiles.save_report(self.profile["profile_id"], "Andrea", self.report)
-        result = {"status": "ready", "abstained": False, "activities": ["cooking"],
-                  "activity_confidences": {"cooking": .8}, "time_context": "sensors-and-routine-clock"}
-        timer = SimpleNamespace(current_date="2026-01-05")  # a Monday
         config = {"house_id": "house-1", "profile_id": self.profile["profile_id"]}
-        activity._attach_routine_context(result, {"har_config": config}, timer, "11:30")
+        start = datetime(2026, 1, 5, 11)  # a Monday
+        timer = SimpleNamespace(current_date="2026-01-05", simulated_start_time=start, elapsed_time=timedelta())
+        state = {}
+        result = {}
+        for minute in range(60):
+            timer.elapsed_time = timedelta(seconds=minute)  # one real second is one simulated minute
+            result = {"status": "ready", "abstained": False, "activities": ["cooking"],
+                      "activity_confidences": {"cooking": .8}}
+            now = (start + timedelta(minutes=minute)).strftime("%H:%M")
+            activity._attach_routine_context(result, {"har_config": config}, timer, now, state, ["cooking"])
+        self.assertEqual(result["routine"]["profile"], "Andrea")
+        self.assertEqual(result["routine_recognized"], ["cooking"])
+        self.assertEqual(result["routine_session"], {"score": 100, "minutes": 60})
         text = activity._learned_activity_text(result)
-        self.assertTrue(text.startswith("Activities (ML, uncalibrated %): cooking (80%)"))
-        self.assertIn("Routine consistency of Andrea (Mon):", text)
-        self.assertIn("cooking now: usual", text)
-        self.assertNotIn("Uses sensors and routine time", text)
-        self.assertNotIn("Confidence is uncalibrated", text)
+        self.assertEqual(text, "Activities (ML, uncalibrated %): cooking (80%)")
+        # Relaxing when it is not usual lowers the session score.
+        for minute in range(60, 120):
+            timer.elapsed_time = timedelta(seconds=minute)
+            now = (start + timedelta(minutes=minute)).strftime("%H:%M")
+            activity._attach_routine_context(result, {"har_config": config}, timer, now, state, ["relaxing"])
+        self.assertLess(result["routine_session"]["score"], 70)
+        # A new simulation start restarts the score.
+        timer.simulated_start_time = start + timedelta(days=7)
+        timer.elapsed_time = timedelta()
+        activity._attach_routine_context(result, {"har_config": config}, timer, "11:00", state, [])
+        self.assertEqual(result["routine_session"]["score"], 100)
 
     def test_missing_profile_report_or_date_leaves_the_text_unchanged(self):
         import activity
@@ -310,6 +355,57 @@ class LiveLineTests(unittest.TestCase):
         activity._attach_routine_context(result, {"har_config": config}, SimpleNamespace(), "11:30")
         self.assertNotIn("routine", result)
         self.assertEqual(activity._learned_activity_text(result), "Activities (ML, uncalibrated %): None")
+        # Without a simulation clock the routine is shown but no session is scored.
+        activity._attach_routine_context(result, {"har_config": config}, SimpleNamespace(current_date="2026-01-05"),
+                                         "11:30", {}, [])
+        self.assertIn("routine", result)
+        self.assertNotIn("routine_session", result)
+
+
+class LiveConsistencyTests(unittest.TestCase):
+    @staticmethod
+    def usual(first, last, name="cooking"):
+        return lambda minute: {name} if first <= minute <= last else set()
+
+    def run_session(self, scorer, minutes, recognized, usual):
+        for minute in minutes:
+            scorer.observe(minute, recognized(minute), usual)
+        return scorer
+
+    def test_following_the_routine_keeps_the_score_at_100(self):
+        scorer = self.run_session(LiveConsistency(15), range(120),
+                                  lambda m: {"cooking"} if m < 60 else set(), self.usual(0, 59))
+        self.assertEqual(scorer.summary(), {"score": 100, "minutes": 60})
+
+    def test_other_activities_and_skipped_usual_ones_lower_the_score(self):
+        scorer = self.run_session(LiveConsistency(15), range(120),
+                                  lambda m: {"relaxing"} if m < 60 else set(), self.usual(0, 59))
+        self.assertEqual(scorer.score(), 0)
+        skipped = self.run_session(LiveConsistency(15), range(60), lambda m: set(), self.usual(0, 29))
+        self.assertEqual(skipped.score(), 0)
+
+    def test_starting_within_the_tolerance_is_not_penalized(self):
+        # The usual window already includes the tolerance, as in a profile report.
+        scorer = LiveConsistency(15)
+        self.run_session(scorer, range(10), lambda m: set(), self.usual(0, 74))
+        self.assertEqual(scorer.score(), 100)  # usual minutes wait for the tolerance before counting
+        self.run_session(scorer, range(10, 100), lambda m: {"cooking"} if m < 70 else set(), self.usual(0, 74))
+        self.assertEqual(scorer.score(), 100)
+
+    def test_uncertain_minutes_are_not_compared(self):
+        scorer = self.run_session(LiveConsistency(15), range(60), lambda m: None, self.usual(0, 59))
+        self.assertEqual(scorer.summary(), {"score": 100, "minutes": 0})
+
+    def test_each_minute_counts_once_and_short_gaps_are_filled(self):
+        scorer = LiveConsistency(0)
+        always = self.usual(0, 1000)
+        scorer.observe(0, {"cooking"}, always)
+        scorer.observe(0, {"cooking"}, always)
+        scorer.observe(3, {"cooking"}, always)
+        self.assertEqual(scorer.minutes, 4)
+        scorer.observe(20, {"cooking"}, always)  # longer gaps are filled only up to five minutes
+        self.assertEqual(scorer.minutes, 4 + LiveConsistency.MAX_GAP_MINUTES + 1)
+
 
     def test_activity_log_times_carry_the_simulated_date(self):
         import activity

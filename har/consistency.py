@@ -4,7 +4,8 @@ The days come either from labelled daily routines assigned to weekdays, varied
 by explicit synthetic settings, or from imported activity logs of real people.
 Scores describe how much a person repeats their own routine; they are not
 model accuracy. No LLM, sensor or trained model is used here. Person profiles
-(har.profiles) keep the days and the saved report.
+(har.profiles) keep the days and the saved report. During a simulation the live
+comparison receives the recognized activities; it never changes recognition.
 """
 
 import csv
@@ -273,9 +274,13 @@ def consistency_report(days, *, tolerance_minutes=15, source=None):
                 for m in range(DAY_MINUTES):
                     row[m] += values[m]
         if group:
-            profile[WEEKDAYS[weekday]] = {"days": len(group),
-                                          "share": {name: [round(c / len(group), 4) for c in counts[name]]
-                                                    for name in activities}}
+            # share: days with the activity within the tolerance (usual windows);
+            # presence: days with the activity at that exact minute (usual start times).
+            profile[WEEKDAYS[weekday]] = {
+                "days": len(group),
+                "share": {name: [round(c / len(group), 4) for c in counts[name]] for name in activities},
+                "presence": {name: [round(sum(mask[name][m] for mask in masks if name in mask) / len(group), 4)
+                                    for m in range(DAY_MINUTES)] for name in activities}}
         others = len(group) - 1
         if others < 1:
             if group:
@@ -326,17 +331,65 @@ def consistency_report(days, *, tolerance_minutes=15, source=None):
 
 # Live context -----------------------------------------------------------------
 
+def _usual_set(shares):
+    return {name for name, share in shares.items() if share >= USUAL_SHARE}
+
+
+def _next_usual(profile, minute, tolerance):
+    """The next activity that becomes usual later today, after the usual windows around now.
+
+    Start times come from the exact-minute presence; reports saved before it
+    existed use the usual window shifted by the tolerance instead.
+    """
+    windows = profile.get("share", {})
+    exact = profile.get("presence")
+    starts = exact if exact else windows
+    shift = 0 if exact else tolerance
+    best = None
+    for name, values in starts.items():
+        window = windows.get(name, values)
+        m = minute + 1
+        while m < DAY_MINUTES and window[m] >= USUAL_SHARE:
+            m += 1  # still inside the usual window around now
+        while m < DAY_MINUTES and values[m] < USUAL_SHARE:
+            m += 1
+        if m >= DAY_MINUTES:
+            continue
+        end = m
+        while end < DAY_MINUTES and values[end] >= USUAL_SHARE:
+            end += 1
+        start = min(m + shift, end - 1)
+        candidate = (start, -max(values[m:end]), name)
+        if best is None or candidate < best:
+            best = candidate
+    if best is None:
+        return None
+    return {"activity": best[2], "start": _clock(best[0]), "share": -best[1]}
+
+
 def live_context(report, weekday, clock_seconds_value):
-    """Routine context at a simulated weekday and time, for the live activity line."""
+    """Routine context at a simulated weekday and time, for the live routine panel."""
     if report is None or weekday is None or clock_seconds_value is None:
         return None
     name = WEEKDAYS[weekday]
     row = next((row for row in report.get("weekdays", []) if row.get("weekday") == name), None)
-    profile = report.get("profile", {}).get(name)
+    profile = report.get("profile", {}).get(name) or {}
     minute = int(clock_seconds_value // 60) % DAY_MINUTES
-    shares = {activity: values[minute] for activity, values in (profile or {}).get("share", {}).items()}
-    return {"weekday": name, "consistency": row.get("consistency") if row else None,
-            "days": row.get("days", 0) if row else 0, "shares": shares, "profile": report.get("profile_name")}
+    shares = {activity: values[minute] for activity, values in profile.get("share", {}).items()}
+    ranked = sorted((-share, activity) for activity, share in shares.items() if share > 0)
+    likely = (-ranked[0][0], ranked[0][1]) if ranked else None
+    return {"weekday": name, "clock": _clock(minute), "consistency": row.get("consistency") if row else None,
+            "days": row.get("days", 0) if row else 0, "shares": shares, "profile": report.get("profile_name"),
+            "tolerance_minutes": report.get("tolerance_minutes", 0),
+            "most_likely": {"activity": likely[1], "share": likely[0]} if likely else None,
+            "next": _next_usual(profile, minute, report.get("tolerance_minutes", 0)) if profile else None}
+
+
+def usual_activities(report, when):
+    """Activities usual at a simulated datetime: within the tolerance on at least half of those weekdays."""
+    profile = report.get("profile", {}).get(WEEKDAYS[when.weekday()]) or {}
+    minute = when.hour * 60 + when.minute
+    return _usual_set({name: values[minute] for name, values in profile.get("share", {}).items()})
 
 
 def routine_status(share):
@@ -345,19 +398,101 @@ def routine_status(share):
     return "usual" if share >= USUAL_SHARE else "occasional"
 
 
-def format_live_line(context, activities):
+class LiveConsistency:
+    """Consistency of one simulation with the person's usual routine, from 0 to 100.
+
+    Each simulated minute is compared like a day in the report, weighted by time:
+    a recognized activity matches when it is usual at that minute, and a usual
+    activity matches when it is recognized within the tolerance. A usual minute
+    is therefore judged only once the tolerance has passed, so starting a little
+    late is not penalized. Minutes with an uncertain prediction are not compared,
+    and minutes where nothing happens and nothing is usual do not count.
+    """
+
+    MAX_GAP_MINUTES = 5  # missed polls are filled with the latest observation up to this gap
+
+    def __init__(self, tolerance_minutes):
+        self.tolerance = int(tolerance_minutes or 0)
+        self.matched = self.compared = self.minutes = 0
+        self.last_minute = None
+        self._own = {}
+        self._pending = []
+
+    def observe(self, minute, recognized, usual_at):
+        """Add simulated minute `minute`; recognized is a set of activities or None when uncertain."""
+        if self.last_minute is not None and minute <= self.last_minute:
+            return
+        first = minute if self.last_minute is None else max(self.last_minute + 1, minute - self.MAX_GAP_MINUTES)
+        for m in range(first, minute + 1):
+            self._add(m, None if recognized is None else frozenset(recognized), usual_at(m))
+        self.last_minute = minute
+        self._resolve(minute)
+
+    def _add(self, minute, own, usual):
+        self._own[minute] = own
+        if own is None:
+            return
+        for name in own:
+            self.compared += 1
+            self.matched += name in usual
+        self._pending.extend((minute, name) for name in usual)
+        if own or usual:
+            self.minutes += 1
+
+    def _resolve(self, now):
+        waiting = []
+        for minute, name in self._pending:
+            if minute + self.tolerance > now:
+                waiting.append((minute, name))
+                continue
+            self.compared += 1
+            self.matched += any(name in (self._own.get(m) or ()) for m in
+                                range(minute - self.tolerance, minute + self.tolerance + 1))
+        self._pending = waiting
+        horizon = now - 2 * self.tolerance - 1
+        for minute in [m for m in self._own if m < horizon]:
+            del self._own[minute]
+
+    def score(self):
+        return 100 if not self.compared else round(100 * self.matched / self.compared)
+
+    def summary(self):
+        return {"score": self.score(), "minutes": self.minutes}
+
+
+def format_routine_panel(context, activities, session=None):
+    """Text of the live routine panel; activities is None when the prediction is uncertain."""
     if not context:
         return None
-    owner = f" of {context['profile']}" if context.get("profile") else ""
-    heading = f"Routine consistency{owner} ({context['weekday'][:3]})"
-    if context["consistency"] is None or not math.isfinite(context["consistency"]):
-        return f"{heading}: not enough history"
-    text = f"{heading}: {context['consistency']:.0%} over {context['days']} weeks"
-    shares = context["shares"]
-    detected = [f"{name} now: {routine_status(shares.get(name))}" for name in sorted(activities)]
-    expected = sorted(name for name, share in shares.items() if share >= USUAL_SHARE and name not in activities)
-    if detected:
-        text += " · " + ", ".join(detected)
-    if expected:
-        text += "\nUsually at this time: " + ", ".join(expected)
-    return text
+    owner = context.get("profile") or "this person"
+    weekday = context["weekday"]
+    plural = weekday + "s"
+    lines = [f"{owner} · {weekday} {context.get('clock', '')}".rstrip()]
+    shares = context.get("shares", {})
+    present = sorted(((share, name) for name, share in shares.items() if share > 0), key=lambda i: (-i[0], i[1]))
+    if not context.get("days"):
+        lines.append(f"No {plural} in the history yet.")
+    else:
+        lines.append("Usually now: " + (", ".join(f"{name} {share:.0%}" for share, name in present[:3])
+                                        or "nothing"))
+        likely = context.get("most_likely")
+        lines.append("Most likely now: " + (f"{likely['activity']} ({likely['share']:.0%} of {plural})"
+                                            if likely else "nothing"))
+        upcoming = context.get("next")
+        lines.append("Next likely: " + (f"{upcoming['activity']} at {upcoming['start']} "
+                                        f"({upcoming['share']:.0%} of {plural})" if upcoming
+                                        else "nothing else usual today"))
+    if activities is None:
+        lines.append("Recognized now: uncertain")
+    else:
+        lines.append("Recognized now: " + (", ".join(f"{name} ({routine_status(shares.get(name))})"
+                                                     for name in sorted(activities)) or "nothing"))
+    if session is not None:
+        lines.append(f"Session consistency: {session['score']}/100 over {session['minutes']} compared min")
+    consistency = context.get("consistency")
+    history = (f"{consistency:.0%} on {plural} over {context['days']} weeks"
+               if consistency is not None and math.isfinite(consistency) else "not enough history")
+    lines.append(f"History consistency: {history}")
+    lines.append(f"% = {plural} with the activity within ±{context.get('tolerance_minutes', 0)} min; "
+                 "they need not add up to 100%.")
+    return "\n".join(lines)

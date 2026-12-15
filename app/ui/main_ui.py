@@ -441,7 +441,7 @@ def build_home_ui(ctx: AppContext):
 
     # Compact timer: its space is reserved before Manual mode creates the controls.
     timer_container = set_theme_role(
-        tk.Frame(right_container, bg="lightgrey", width=400, height=270),
+        tk.Frame(right_container, bg="lightgrey", width=400, height=300),
         "panel",
     )
     timer_container.pack(side=tk.TOP, fill=tk.X, expand=False, padx=10, pady=(4, 4))
@@ -453,11 +453,12 @@ def build_home_ui(ctx: AppContext):
     timer_frame.pack(fill=tk.BOTH, expand=True)
     ctx.timer_frame = timer_frame
 
-    from app.ui.house_setup import build_house_setup
+    from app.ui.house_setup import build_house_setup, build_routine_now
 
     build_house_setup(ctx, right_container).frame.pack(side=tk.TOP, fill=tk.X, padx=16, pady=(0, 4))
+    build_routine_now(ctx, right_container).frame.pack(side=tk.TOP, fill=tk.X, padx=16, pady=(0, 4))
 
-    # Recognized activities and routine consistency use the remaining space.
+    # Recognized activities use the remaining space.
     activity_container = set_theme_role(
         tk.Frame(right_container, bg="lightgrey", width=400, height=150),
         "panel",

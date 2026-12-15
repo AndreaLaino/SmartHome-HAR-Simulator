@@ -190,6 +190,10 @@ def start_sim(ctx: AppContext):
         except Exception as e:
             logger.warning("Unable to set Smart Meter mode: %s", e)
         runtime_initialized = True
+        started = getattr(timer_app_instance, "simulated_start_time", None)
+        if started is not None:
+            # Later Manual sessions in this run start from the same simulated date.
+            ctx._manual_start_date = started.date().isoformat()
         _bind_canvas_click()
         interaction_state = ctx.house_state.interaction_log_state()
         if interaction_state.get("interaction_file") is None:
@@ -250,6 +254,7 @@ def start_sim(ctx: AppContext):
         pause_callback=_on_pause,
         reset_callback=_on_reset,
         start_time_mode=ctx.preferences.get("start_time", "computer"),
+        start_date=getattr(ctx, "_manual_start_date", None),
     )
 
     ctx.timer_app_instance = timer_app_instance
@@ -259,6 +264,8 @@ def start_sim(ctx: AppContext):
     if not hasattr(ctx, 'activity_label') or ctx.activity_label is None:
         from app.ui.activity_comparison import ActivityComparisonLabel
         ctx.activity_label = ActivityComparisonLabel(ctx.activity_frame)
+    if getattr(ctx, "_routine_now", None) is not None:
+        ctx.activity_label.routine_panel = ctx._routine_now
 
     apply_theme = getattr(ctx, "_apply_theme", None)
     if callable(apply_theme):

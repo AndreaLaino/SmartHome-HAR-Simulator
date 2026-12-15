@@ -11,6 +11,7 @@ class TimerApp:
         pause_callback=None,
         reset_callback=None,
         start_time_mode="computer",
+        start_date=None,
     ):
         self.start_callback = start_callback
         self.stop_callback = stop_callback
@@ -37,7 +38,7 @@ class TimerApp:
         self.elapsed_time = timedelta()
         self.simulated_start_time = None
         self.advanced = False
-        self.current_date = datetime.today().strftime("%Y-%m-%d")
+        self.current_date = self._valid_date(start_date) or datetime.today().strftime("%Y-%m-%d")
         self.advance_remaining = 0  # Track remaining seconds to advance
         self.advance_speed = 1
         self.last_update = None
@@ -67,16 +68,28 @@ class TimerApp:
 
         self.start_hour_entry.insert(0, initial_start_hour)
 
+        # Simulated start date: it sets the weekday used by the person's routine.
+        self.start_date_label = tk.Label(
+            self.timer_frame,
+            text="Start Date (YYYY-MM-DD):",
+            font=("Helvetica", 11),
+            bg="lightgrey",
+        )
+        self.start_date_label.grid(row=2, column=0, pady=4, padx=(12, 4), sticky="e")
+        self.start_date_entry = tk.Entry(self.timer_frame, font=("Helvetica", 12), width=10, justify="center")
+        self.start_date_entry.grid(row=2, column=1, pady=4, padx=(4, 12), ipady=3, sticky="ew")
+        self.start_date_entry.insert(0, self.current_date)
+
         # Start/Stop and Reset buttons
         self.start_stop_button = tk.Button(self.timer_frame, text="Start", font=("Helvetica", 12, "bold"), command=self.start_stop)
-        self.start_stop_button.grid(row=2, column=0, pady=4, padx=(12, 4), sticky="ew", ipady=4)
+        self.start_stop_button.grid(row=3, column=0, pady=4, padx=(12, 4), sticky="ew", ipady=4)
 
         self.reset_button = tk.Button(self.timer_frame, text="Reset", font=("Helvetica", 12), command=self.reset)
-        self.reset_button.grid(row=2, column=1, pady=4, padx=(4, 12), sticky="ew", ipady=4)
+        self.reset_button.grid(row=3, column=1, pady=4, padx=(4, 12), sticky="ew", ipady=4)
 
         # Speed controls
         speed_frame = tk.Frame(self.timer_frame, bg="lightgrey")
-        speed_frame.grid(row=3, column=0, columnspan=2, pady=4, padx=12, sticky="ew")
+        speed_frame.grid(row=4, column=0, columnspan=2, pady=4, padx=12, sticky="ew")
         speed_frame.columnconfigure((0, 1, 2, 3), weight=1)
 
         tk.Label(speed_frame, text="Speed", font=("Helvetica", 11), bg="lightgrey").grid(row=0, column=0, padx=4)
@@ -90,10 +103,10 @@ class TimerApp:
 
         # Advance buttons
         self.advance_button = tk.Button(self.timer_frame, text="Advance 15 min", font=("Helvetica", 11), command=self.advance_time)
-        self.advance_button.grid(row=4, column=0, pady=(4, 10), padx=(12, 4), sticky="ew", ipady=4)
+        self.advance_button.grid(row=5, column=0, pady=(4, 10), padx=(12, 4), sticky="ew", ipady=4)
 
         self.advance_hour_button = tk.Button(self.timer_frame, text="Advance 1 hour", font=("Helvetica", 11), command=self.advance_hour)
-        self.advance_hour_button.grid(row=4, column=1, pady=(4, 10), padx=(4, 12), sticky="ew", ipady=4)
+        self.advance_hour_button.grid(row=5, column=1, pady=(4, 10), padx=(4, 12), sticky="ew", ipady=4)
 
         self.update_timer()
 
@@ -102,14 +115,34 @@ class TimerApp:
             return "00:00"
         return datetime.now().strftime("%H:%M")
 
+    @staticmethod
+    def _valid_date(value):
+        """The date as YYYY-MM-DD, or None when it is missing or invalid."""
+        try:
+            return datetime.strptime(str(value).strip(), "%Y-%m-%d").strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            return None
+
+    def _entered_start_date(self):
+        """The simulated start date; without a date field (older callers) it is today."""
+        entry = getattr(self, "start_date_entry", None)
+        if entry is None:
+            return datetime.today().date()
+        return datetime.strptime(entry.get().strip(), "%Y-%m-%d").date()
+
     def start_stop(self):
         if not self.is_running:
             if self.start_time is None:
                 start_hour_str = self.start_hour_entry.get()
                 try:
-                    today = datetime.today()
+                    start_date = self._entered_start_date()
+                except ValueError:
+                    print("Invalid date format. Use YYYY-MM-DD.")
+                    return
+                try:
                     simulated_start_time = datetime.strptime(start_hour_str, "%H:%M").time()
-                    self.simulated_start_time = datetime.combine(today, simulated_start_time)
+                    self.simulated_start_time = datetime.combine(start_date, simulated_start_time)
+                    self.current_date = start_date.strftime("%Y-%m-%d")
 
                     self.start_time = datetime.now()
                     self.elapsed_time = timedelta()
@@ -301,7 +334,10 @@ class TimerApp:
         self.elapsed_time = timedelta()
         self.simulated_start_time = None
         self.reset_flag()
-        self.current_date = datetime.today().strftime("%Y-%m-%d")
+        # The entered start date is kept; an invalid entry falls back to today.
+        entry = getattr(self, "start_date_entry", None)
+        self.current_date = (self._valid_date(entry.get()) if entry is not None else None) \
+            or datetime.today().strftime("%Y-%m-%d")
         self.last_update = None
 
         self.start_hour_entry.delete(0, tk.END)

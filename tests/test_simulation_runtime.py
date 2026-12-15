@@ -154,6 +154,40 @@ class TimerProgressionTests(unittest.TestCase):
         self.assertEqual(timer.start_stop_button.options["text"], "Stop")
         timer.start_callback.assert_called_once_with()
 
+    def test_start_uses_the_entered_date_for_the_routine_weekday(self):
+        timer = make_timer(running=False)
+        timer.start_hour_entry.value = "23:59"
+        timer.start_date_entry = FakeWidget(" 2026-01-05 ")  # a Monday
+        timer.start_stop()
+        self.assertEqual(timer.simulated_start_time, datetime(2026, 1, 5, 23, 59))
+        self.assertEqual(timer.current_date, "2026-01-05")
+        timer.elapsed_time = timedelta(seconds=2)
+        self.assertEqual(timer.get_simulated_time(), "00:01")
+        self.assertEqual(timer.current_date, "2026-01-06")
+
+    def test_invalid_start_dates_leave_the_session_unstarted(self):
+        for invalid in ("", "2026-02-30", "05/01/2026", "monday"):
+            with self.subTest(invalid=invalid):
+                timer = make_timer(running=False)
+                timer.start_date_entry = FakeWidget(invalid)
+                timer.start_callback = Mock()
+                with patch("builtins.print"):
+                    timer.start_stop()
+                self.assertFalse(timer.is_running)
+                self.assertIsNone(timer.simulated_start_time)
+                self.assertEqual(timer.current_date, "2026-02-28")
+                timer.start_callback.assert_not_called()
+
+    def test_reset_keeps_the_entered_date_or_falls_back_to_today(self):
+        timer = make_timer(start=datetime(2026, 1, 5, 12))
+        timer.start_date_entry = FakeWidget("2026-01-05")
+        timer.current_date = "2026-01-06"
+        timer.reset()
+        self.assertEqual(timer.current_date, "2026-01-05")
+        timer.start_date_entry.value = "not a date"
+        timer.reset()
+        self.assertEqual(timer.current_date, "2026-02-28")
+
     def test_invalid_start_times_leave_the_session_unstarted(self):
         for invalid in ("", "24:00", "12:60", "noon", "2026-02-28 12:00"):
             with self.subTest(invalid=invalid):
