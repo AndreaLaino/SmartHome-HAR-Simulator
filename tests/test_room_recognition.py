@@ -1,6 +1,7 @@
 import unittest
 
-from models import Device, Door, Point, Sensor, Wall
+from har.features import _room_type
+from models import Device, Door, Fixture, Point, Sensor, Wall
 from room_recognition import find_room_polygons, point_in_polygon, recognize_rooms
 
 
@@ -117,6 +118,61 @@ class RoomClassificationTests(unittest.TestCase):
         rooms = recognize_rooms(self.walls, [], [], devices, [])
 
         self.assertIn("Office", {room.inferred_type for room in rooms})
+
+    def room_types(self, sensors, objects, points=()):
+        rooms = recognize_rooms(self.walls, [], sensors, objects, list(points))
+        left = next(room for room in rooms if point_in_polygon(5, 5, room.polygon))
+        right = next(room for room in rooms if point_in_polygon(15, 5, room.polygon))
+        return left.inferred_type, right.inferred_type
+
+    def test_bed_fixture_outweighs_a_computer_desk_and_its_weight_sensor(self):
+        objects = [
+            Fixture("letto", 3, 5, "Bed"),
+            Device("pc", 5, 5, "Computer", 200, 0, 100, 200),
+            Device("pc2", 6, 5, "Computer", 200, 0, 100, 200),
+            Fixture("desk", 7, 5, "Chair"),
+        ]
+        sensors = [Sensor("weight_bed", 3, 5, "Weight", 0, 1, 1, 0), Sensor("pir", 4, 5, "PIR", 0, 1, 1, 0)]
+        self.assertEqual(self.room_types(sensors, objects)[0], "Bedroom")
+        # Three computers at a labelled desk still make an office despite a bed.
+        objects.append(Device("pc3", 8, 5, "Computer", 200, 0, 100, 200))
+        self.assertEqual(self.room_types(sensors, objects, [Point("desk", 8, 6)])[0], "Office")
+
+    def test_toilet_and_shower_outweigh_a_washing_machine(self):
+        objects = [
+            Device("washing_machine", 3, 5, "Washing_Machine", 500, 0, 100, 500),
+            Fixture("water", 5, 5, "Toilet"),
+            Fixture("shower", 7, 5, "Shower"),
+            Device("laundry_only", 15, 5, "Washing Machine", 500, 0, 100, 500),
+        ]
+        # A Weight sensor on the toilet is not bedroom evidence.
+        sensors = [Sensor("weight_water", 5, 5, "Weight", 0, 1, 1, 0)]
+        self.assertEqual(self.room_types(sensors, objects), ("Bathroom", "Laundry"))
+
+    def test_sofa_microwave_and_passive_fixtures_are_room_evidence(self):
+        objects = [
+            Fixture("divano", 3, 5, "Sofa"),
+            Device("console", 5, 5, "PlayStation", 200, 0, 100, 200),
+            Device("microwave", 15, 5, "Microwave", 1000, 0, 500, 1000),
+        ]
+        self.assertEqual(self.room_types([], objects), ("Living room", "Kitchen"))
+        # Kitchen appliances keep an open-plan kitchen a kitchen with a sofa and TV.
+        objects = [Device("microwave", 3, 5, "Microwave", 1000, 0, 500, 1000),
+                   Device("dishwasher", 4, 5, "Dishwasher", 1800, 0, 100, 1800),
+                   Device("tv", 5, 5, "TV", 100, 0, 50, 100), Fixture("sofa", 6, 5, "Sofa"),
+                   Fixture("table", 7, 5, "Chair")]
+        self.assertEqual(self.room_types([], objects)[0], "Kitchen")
+
+    def test_room_with_only_presence_sensors_is_a_hall(self):
+        sensors = [Sensor("main_door", 5, 5, "PIR", 0, 1, 1, 0), Sensor("pir_kitchen", 15, 5, "PIR", 0, 1, 1, 0)]
+        objects = [Device("oven", 15, 5, "Oven", 1000, 0, 500, 1000)]
+        rooms = recognize_rooms(self.walls, [], sensors, objects, [])
+        hall = next(room for room in rooms if point_in_polygon(5, 5, room.polygon))
+        self.assertEqual((hall.inferred_type, hall.confidence), ("Hall", 0.67))
+        self.assertEqual(self.room_types(sensors, objects)[1], "Kitchen")
+        self.assertEqual(self.room_types([], objects)[0], "Unknown")
+        self.assertEqual(_room_type("Hall"), "hallway")
+        self.assertEqual(_room_type("Living room"), "livingroom")
 
 
 if __name__ == "__main__":

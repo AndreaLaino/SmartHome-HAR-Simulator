@@ -23,7 +23,22 @@ ROOM_TYPES = (
 )
 
 _DEVICE_SCORES = {
+    # Passive fixtures are strong evidence: a bed makes a bedroom even with a
+    # desk and computer, while a toilet or shower makes a bathroom.
+    "bed": {"Bedroom": 15},
+    "toilet": {"Bathroom": 6},
+    "shower": {"Bathroom": 6},
+    "sink": {"Bathroom": 2, "Kitchen": 2},
+    "sofa": {"Living room": 4},
+    "chair": {"Dining room": 1},
     "oven": {"Kitchen": 6},
+    "microwave": {"Kitchen": 5},
+    "stove": {"Kitchen": 5},
+    "cooktop": {"Kitchen": 5},
+    "toaster": {"Kitchen": 3},
+    "air fryer": {"Kitchen": 3},
+    "kettle": {"Kitchen": 3},
+    "freezer": {"Kitchen": 3},
     "dishwasher": {"Kitchen": 5},
     "coffee machine": {"Kitchen": 4},
     "fridge": {"Kitchen": 5},
@@ -32,6 +47,9 @@ _DEVICE_SCORES = {
     "computer": {"Office": 4},
     "pc": {"Office": 4},
     "tv": {"Living room": 5},
+    "television": {"Living room": 5},
+    "playstation": {"Living room": 3},
+    "console": {"Living room": 3},
 }
 
 _POINT_KEYWORDS = {
@@ -315,18 +333,17 @@ def _classify_room(
             scores["Office"] += math.log2(workstation_count) * 2
 
     # Conflicting evidence reduces confidence instead of forcing a fixed label.
-    scores["Office"] -= 1.5 * bed_count
+    scores["Office"] -= 1.5 * bed_count + 3 * device_counts["bed"]
     scores["Bedroom"] -= 0.75 * computer_count
 
     sensor_types = [str(sensor.type) for sensor in sensors]
-    if sensor_types.count("Weight") >= 1:
-        scores["Bedroom"] += 1
-        scores["Office"] += 0.5
     if "Temperature" in sensor_types:
         scores["Kitchen"] += 0.5
         scores["Bathroom"] += 0.5
     if sensor_types and all(sensor_type in ("PIR", "Switch") for sensor_type in sensor_types):
-        scores["Hall"] += 1
+        # Only presence sensors and switches, with no other room evidence,
+        # describe a passage such as an entrance hall.
+        scores["Hall"] += 1 if any(score > 0 for score in scores.values()) else 2
 
     if not scores:
         return "Unknown", 0.0

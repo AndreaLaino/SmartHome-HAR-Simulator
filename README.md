@@ -536,6 +536,14 @@ shared room boundaries. Devices without a Smart Meter are excluded, and rooms
 without meters are marked **No smart meters**. **Scenario > Recognize rooms**
 shows the same live totals in the room list.
 
+Room types are inferred from the appliances and passive fixtures inside each
+room. A bed makes a bedroom even with a desk and one or two computers, a
+toilet or shower makes a bathroom even with a washing machine, a sofa or TV
+suggests a living room, and kitchen appliances keep an open-plan kitchen a
+kitchen. A room with only presence sensors or switches is a hall. Choose
+another type in **Scenario > Recognize rooms** when the inference is wrong;
+that choice is kept.
+
 **Settings > Sensors** controls other sensors, while **Settings > PIR sensors**
 controls PIR markers separately. Each offers **With names**, **Markers only**,
 and **Hidden**, remembered between launches. PIR markers and names are independent

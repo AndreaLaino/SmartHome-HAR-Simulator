@@ -45,8 +45,12 @@ def latest(data, key, default=None):
     return number(value, default) if value is not None else default
 
 
+_ROOM_ALIASES = {"hall": "hallway"}  # Room recognition names the hallway "Hall".
+
+
 def _room_type(value):
     key = "".join(char for char in str(value).casefold() if char.isalnum())
+    key = _ROOM_ALIASES.get(key, key)
     return key if key in ROOMS else "other"
 
 
