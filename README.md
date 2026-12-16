@@ -514,7 +514,10 @@ replaces it, `--session` and `--partition` narrow the selection, `--archive`
 reads another session folder). `events.csv` has one row each time a sensor's
 reading changes: original sensor ID, sensor category, measurement and unit,
 room type, the device or fixture it observes with its type and category, rated
-power, and the value. An empty value is a missing reading, not zero. The
+power, and the value. A power reading becomes an event only when the device
+turns on or off (5% of its rated power) or changes by at least 10% of its rated
+power, so a running appliance's small fluctuations do not repeat the same event.
+An empty value is a missing reading, not zero. The
 ground truth stays out of that file: `activities.csv` lists the activity
 intervals and `events_with_activity.csv` repeats the events with a
 `true_activity` column for reading and reports. `sensors.csv` describes each
@@ -545,6 +548,24 @@ samples, empty when unknown. Each window keeps its session, day and seeds, so
 train/test splits can keep whole days together. `metadata.json` records the
 column meanings, each house's sensor grouping, the window counts and the
 sessions used.
+
+`python scripts/run_har_experiments.py --dataset saves/har_datasets/<folder>
+--house-a "<house A>" --house-b "<house B>"` runs the HAR experiments on such a
+dataset and writes them to `saves/har_experiments/<dataset>_<date>_<time>/`.
+Only windows with a known activity are used. Days are split per house as in
+cross-validation by day: by default 5 repetitions (`--repeats`), each testing a
+different 20% of the days (`--test-share`) after a seeded shuffle (`--seed`), so
+every day is tested once and a day's windows never span training and test.
+Logistic Regression, Random Forest and Gradient Boosting (`--model` to choose)
+are trained on A's or B's training days and tested on the test days of the same
+house (E1 within-home) and, without retraining, of the other house (E2
+cross-home). The same runs use raw sensor-ID columns (E3) and semantic columns
+without smart meters or without presence sensors (E4). `summary.csv` has
+accuracy, balanced accuracy and macro-F1 (mean and standard deviation over
+repetitions), `per_activity.csv` precision, recall and F1, `confusion_matrices.csv`
+the matrices summed over repetitions, `report.md` readable tables, and
+`results.json` the splits, seeds and every evaluation. These are results on
+simulated days, not measurements on real people.
 
 ## Editor And Simulation Controls
 
