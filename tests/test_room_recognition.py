@@ -138,6 +138,17 @@ class RoomClassificationTests(unittest.TestCase):
         objects.append(Device("pc3", 8, 5, "Computer", 200, 0, 100, 200))
         self.assertEqual(self.room_types(sensors, objects, [Point("desk", 8, 6)])[0], "Office")
 
+    def test_laptop_is_workstation_evidence_like_a_desktop_computer(self):
+        desk = [Point("desk", 5, 6)]
+        desktop = [Device("pc", 5, 5, "Computer", 250, 0, 100, 250)]
+        laptop = [Device("laptop", 5, 5, "Laptop", 65, 0, 15, 65)]
+        self.assertEqual(self.room_types([], desktop, desk)[0], "Office")
+        self.assertEqual(self.room_types([], laptop, desk)[0], "Office")
+        # Swapping the desktop for a laptop keeps a bedroom a bedroom.
+        bed = [Fixture("letto", 3, 5, "Bed")]
+        self.assertEqual(self.room_types([], bed + desktop, desk)[0], "Bedroom")
+        self.assertEqual(self.room_types([], bed + laptop, desk)[0], "Bedroom")
+
     def test_toilet_and_shower_outweigh_a_washing_machine(self):
         objects = [
             Device("washing_machine", 3, 5, "Washing_Machine", 500, 0, 100, 500),

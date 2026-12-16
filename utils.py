@@ -490,7 +490,7 @@ def update_devices_consumption(canvas, devices, delta_seconds, timer_app_instanc
                 # At end of profile: for non-continuous devices, turn OFF and close cycle.
                 # Manually controlled devices remain on past the profile endpoint.
                 if elapsed_min >= profile_duration:
-                    if cycle_type not in ["Fridge", "Computer", "Oven", "Microwave", "TV", "PlayStation"]:
+                    if cycle_type not in ["Fridge", "Computer", "Laptop", "Oven", "Microwave", "TV", "PlayStation"]:
                         # Turn off the device and close the cycle
                         device.state = 0
                         device.current_consumption = 0

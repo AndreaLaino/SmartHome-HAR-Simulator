@@ -16,7 +16,7 @@ devices = []
 # in har.catalogue; neither list assigns a recognized activity.
 DEVICE_TYPES = (
     "Fridge", "Washing_Machine", "Oven", "Microwave", "Toaster",
-    "Coffee_Machine", "Computer", "TV", "PlayStation", "Dishwasher",
+    "Coffee_Machine", "Computer", "Laptop", "TV", "PlayStation", "Dishwasher",
     NORMAL_LIGHT, SMART_LIGHT,
 )
 
@@ -49,6 +49,7 @@ def get_device_params(device_type):
         "Toaster": {"power": 900, "min_consumption": 900, "max_consumption": 900},
         "Coffee_Machine": {"power": 1000, "min_consumption": 100,  "max_consumption": 1300},
         "Computer":    {"power": 250, "min_consumption": 100, "max_consumption": 250},
+        "Laptop":      {"power": 65, "min_consumption": 15, "max_consumption": 65},
         "TV": {"power": 100, "min_consumption": 100, "max_consumption": 100},
         "PlayStation": {"power": 200, "min_consumption": 200, "max_consumption": 200},
         "Dishwasher": {"power": 1800, "min_consumption": 1000, "max_consumption": 1600},

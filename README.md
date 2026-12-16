@@ -585,6 +585,14 @@ in `consumption_profiles.py`. The toaster switches off after its three-minute
 cycle; Microwave, TV, and PlayStation remain on until switched off manually.
 These defaults are simulated examples, not measured appliance traces.
 
+Laptop (65 W rated) has an illustrative 15–45 W working profile with about 2 W
+idle, and stays on until switched off, like Computer. It shares Computer's
+categories (`Device_Computer`, `Device_Entertainment`) and counts as workstation
+evidence in room recognition, so a house that swaps a desktop for a laptop keeps
+the same model inputs and room types. An existing `har_data/catalogue.json`
+gains Laptop when it loads, if its categories exist; existing mappings are never
+changed.
+
 To add a light, select **Device_Lighting** or **All devices**, select **Normal Light** or
 **Smart Light**, and enter its wattage (10 W by default). Both draw their configured
 power while on and 0 W while off, and stay on until switched off. Normal lights

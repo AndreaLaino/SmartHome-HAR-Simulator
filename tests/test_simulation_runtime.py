@@ -987,7 +987,7 @@ class DeviceCycleLifecycleTests(unittest.TestCase):
 
     def test_continuous_devices_remain_on_after_a_profile_finishes(self):
         started = datetime(2026, 2, 28, 12)
-        for device_type in ("Fridge", "Computer", "Oven", "Microwave", "TV", "PlayStation"):
+        for device_type in ("Fridge", "Computer", "Laptop", "Oven", "Microwave", "TV", "PlayStation"):
             with self.subTest(device_type=device_type):
                 timer = make_timer(start=started)
                 timer.elapsed_time = timedelta(seconds=400)
@@ -1007,6 +1007,22 @@ class DeviceCycleLifecycleTests(unittest.TestCase):
                                    make_timer(start=datetime(2026, 2, 28, 12)), {})
         self.assertEqual(off.current_consumption, 0)
         self.assertEqual(idle.current_consumption, 40)
+
+    def test_laptop_draws_laptop_power_below_a_desktop_computer(self):
+        started = datetime(2026, 2, 28, 12)
+        for minutes in range(0, 106, 5):
+            with self.subTest(minutes=minutes):
+                now = started + timedelta(minutes=minutes)
+                with patch("consumption_profiles.add_noise", side_effect=float):
+                    laptop = consumption_profiles.get_device_consumption(
+                        "laptop", "Laptop", now, {"laptop": {"start_time": started, "cycle_type": "Laptop"}})
+                    desktop = consumption_profiles.get_device_consumption(
+                        "pc", "Computer", now, {"pc": {"start_time": started, "cycle_type": "Computer"}})
+                self.assertGreaterEqual(laptop, 15)
+                self.assertLessEqual(laptop, 45)
+                self.assertLess(laptop, desktop)
+        idle = consumption_profiles.get_device_consumption("laptop", "Laptop", started, {})
+        self.assertEqual(idle, 2.0)
 
 
 class HouseStateIsolationTests(unittest.TestCase):

@@ -736,6 +736,7 @@ def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=
     heat_by_type = {
         "Oven": 3.5,
         "Computer": 0.6,
+        "Laptop": 0.2,
         "Washing_Machine": 1.2,
         "Coffee_Machine": 1.0,
         "Dishwasher": 1.2,
@@ -744,6 +745,7 @@ def compute_temperature(sensor, heating_factor, delta_seconds, current_datetime=
     radius_by_type = {
         "Oven": 220.0,
         "Computer": 140.0,
+        "Laptop": 100.0,
         "Washing_Machine": 160.0,
         "Coffee_Machine": 120.0,
         "Dishwasher": 160.0,
