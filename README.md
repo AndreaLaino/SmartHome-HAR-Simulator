@@ -499,6 +499,23 @@ Shared categories, sessions,
 models and reports live under `har_data/`; scenario CSVs preserve house identity,
 custom categories and the selected model ID. Copy both when moving the project.
 
+`python scripts/export_har_dataset.py --house "<house name>"` exports a house's
+recorded sessions as semantic sensor-event tables in
+`saves/har_datasets/<house>_<date>_<time>/` (`-o` chooses the folder, `--force`
+replaces it, `--session` and `--partition` narrow the selection, `--archive`
+reads another session folder). `events.csv` has one row each time a sensor's
+reading changes: original sensor ID, sensor category, measurement and unit,
+room type, the device or fixture it observes with its type and category, rated
+power, and the value. An empty value is a missing reading, not zero. The
+ground truth stays out of that file: `activities.csv` lists the activity
+intervals and `events_with_activity.csv` repeats the events with a
+`true_activity` column for reading and reports. `sensors.csv` describes each
+sensor once, and `metadata.json` records sessions, generator seeds and column
+meanings. Sessions have no calendar date, so times are a day number plus
+HH:MM:SS. Each supplementary experiment of the routine generator restarts the
+scene and is numbered as a separate `episode`, after the recorded routine
+(episode 0).
+
 ## Editor And Simulation Controls
 
 Personal preferences are available from the `Settings` menu. They control the
