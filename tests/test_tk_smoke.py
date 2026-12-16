@@ -342,7 +342,9 @@ class TkSmokeTests(unittest.TestCase):
                          ("42", "60", "source"))
         self.assertTrue(routine.train_after_save.get())
         self.assertEqual([button.cget("text") for button in routine.buttons], [
-            "Propose with Gemini", "Load routine…", "Save routine…", "Generate model & try on map"])
+            "Propose with Gemini", "Load routine…", "Save routine…", "Generate model & try on map",
+            "Generate independent days (no training)"])
+        self.assertEqual((routine.day_count.get(), routine.day_sample_seconds.get()), ("35", "15"))
         for button in routine.buttons:
             self.assertTrue(button.winfo_ismapped())
             self.assertLessEqual(button.winfo_rootx() + button.winfo_width(),
@@ -450,6 +452,35 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIn("frame_encoding", har_storage.read_json(har_storage.session_path(sessions[0]["session_id"])))
         self.assertEqual((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config), before)
         self.assertIsNone(getattr(self.ctx, "timer_app_instance", None))
+
+    def test_routine_generator_saves_independent_days_without_training(self):
+        from app.ui.routine_generator import open_routine_generator
+
+        self.load_home()
+        before = copy.deepcopy((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config))
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        routine.load_example()
+        routine.day_count.set("0")
+        with patch.object(routine, "_worker") as worker:
+            routine.generate_days_button.invoke()
+            worker.assert_not_called()
+        self.assertIn("between 1 and 366", routine.status.get())
+        routine.day_count.set("2")
+        routine.day_sample_seconds.set("300")
+        with patch.object(routine, "_train_and_try") as train:
+            routine.generate_days_button.invoke()
+            self._wait_for_routine(routine)
+        train.assert_not_called()
+        self.assertIn("2 independent days", routine.status.get())
+        self.assertIn("No model was trained", routine.status.get())
+        sessions = [har_storage.load_session(item["session_id"]) for item in har_storage.list_sessions()]
+        self.assertEqual(len(sessions), 2)
+        self.assertEqual(sorted(session["generator"]["independent_days"]["day_index"] for session in sessions),
+                         [0, 1])
+        self.assertEqual({session["generator"]["sample_seconds"] for session in sessions}, {300})
+        self.assertEqual(har_storage.list_model_metadata(), [])
+        self.assertEqual((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config), before)
 
     def test_routine_generator_shows_active_house_and_blocks_proposal_for_empty_map(self):
         from app.ui.routine_generator import open_routine_generator

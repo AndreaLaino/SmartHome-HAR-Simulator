@@ -15,7 +15,7 @@ from har.catalogue import default_catalogue
 from har.features import encode_session
 from har.routine_llm import InvalidRoutineProposal, suggest_plan
 from har.routines import (
-    CONTROL_SECONDS, SOURCE_RUN_COUNT, clock_seconds, example_plan, generate_session,
+    CONTROL_SECONDS, SOURCE_RUN_COUNT, clock_seconds, example_plan, generate_independent_days, generate_session,
     generate_source_sessions, resolve_plan, validate_plan,
 )
 from har.session_codec import pack_session, unpack_session
@@ -226,6 +226,43 @@ class RoutineTests(unittest.TestCase):
         self.assertGreater(len(starts), 1)
         self.assertGreater(len(durations), 1)
         self.assertEqual(observed_ovens, {"meter", "other-meter"})
+
+    def test_independent_days_vary_one_day_each_without_episodes_and_differ_between_houses(self):
+        runtime = scene()
+        before = deepcopy(runtime)
+        with patch("requests.sessions.Session.request", side_effect=AssertionError("No external services")):
+            days = list(generate_independent_days(plan(), runtime, self.catalogue, days=4, sample_seconds=300))
+        self.assertEqual(runtime, before)
+        self.assertEqual(len(days), 4)
+        self.assertEqual(len({day["simulation_session_id"] for day in days}), 4)
+        original = validate_plan(plan(), self.catalogue)
+        starts = set()
+        for index, day in enumerate(days):
+            storage.validate_session(day)
+            self.assertEqual(day["partition"], "source")
+            self.assertNotIn("source_batch", day["generator"])
+            metadata = day["generator"]["independent_days"]
+            self.assertEqual((metadata["day_index"], metadata["count"], metadata["seed"]), (index, 4, 42))
+            self.assertEqual(metadata["original_plan"], original)
+            self.assertEqual(day["generator"]["seed"], metadata["day_seed"])
+            # One simulated day only: no supplementary episodes after midnight.
+            self.assertEqual(day["frames"][-1]["time_seconds"], 86400)
+            varied = validate_plan(day["generator"]["plan"], self.catalogue)
+            for base, period in zip(original["periods"], varied["periods"]):
+                self.assertEqual((period["labels"], period["mode"], period["category"]),
+                                 (base["labels"], base["mode"], base["category"]))
+                self.assertLessEqual(abs(clock_seconds(period["start"]) - clock_seconds(base["start"])), 900)
+            starts.add(varied["periods"][0]["start"])
+        self.assertGreater(len(starts), 1)
+        again = list(generate_independent_days(plan(), scene(), self.catalogue, days=4, sample_seconds=300))
+        self.assertEqual([day["frames"] for day in again], [day["frames"] for day in days])
+        other_house = scene()
+        other_house["har_config"] = {**other_house["har_config"], "house_id": "target-house"}
+        other = list(generate_independent_days(plan(), other_house, self.catalogue, days=4, sample_seconds=300))
+        self.assertNotEqual([day["generator"]["plan"] for day in other], [day["generator"]["plan"] for day in days])
+        for count in (0, 367, True, 2.5):
+            with self.subTest(days=count), self.assertRaises(ValueError):
+                next(generate_independent_days(plan(), scene(), self.catalogue, days=count))
 
     def test_source_batch_controls_enable_single_activity_training_and_keep_gaps_unlabelled(self):
         from har.learning import train_comparison

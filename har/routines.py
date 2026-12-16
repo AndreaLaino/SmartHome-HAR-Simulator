@@ -567,6 +567,55 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
                      "Check that its actions allow different timings or compatible objects.")
 
 
+def generate_independent_days(plan, runtime, catalogue, *, days, seed=42, sample_seconds=60, metered_use=False):
+    """Generate one varied day per session, for datasets split by day.
+
+    Every day applies the source-run time and duration variation to the
+    original plan with its own seed. No supplementary episodes are added and
+    nothing is trained. Day seeds also depend on the house identity, so two
+    houses generated with the same seed do not repeat the same timetable.
+    """
+    if type(days) is not int or not 1 <= days <= 366:
+        raise ValueError("Number of days must be an integer between 1 and 366.")
+    plan, _ = resolve_plan(plan, runtime, catalogue, seed=seed)
+    metered_use = metered_use or any(period_metered_requirement(period) is not None for period in plan["periods"])
+    if not any(period["labels"] for period in plan["periods"]):
+        raise ValueError("The routine needs at least one labelled activity to generate days.")
+    house_id = storage.validate_house_config(runtime.get("har_config"))["house_id"]
+    rng, traces, accepted = random.Random(f"independent-days-v1:{seed}:{house_id}"), set(), 0
+    for _attempt in range(days * 20):
+        varied = _vary_plan(plan, rng)
+        day_seed = rng.randrange(2**32)
+        try:
+            session = generate_session(varied, runtime, catalogue, seed=day_seed, sample_seconds=sample_seconds,
+                                       metered_use=metered_use, _temperature_warmup_seconds=CONTROL_SECONDS)
+        except ValueError as error:
+            # As for source runs, retry timings that overlap a running cycle.
+            if "overlap" not in str(error):
+                raise
+            continue
+        trace = hashlib.sha256(json.dumps(
+            [{key: value for key, value in frame.items() if key != "labels"} for frame in session["frames"]],
+            sort_keys=True, allow_nan=False).encode()).hexdigest()
+        if trace in traces:
+            continue
+        traces.add(trace)
+        session["generator"]["independent_days"] = {
+            "version": 1, "seed": seed, "day_index": accepted, "count": days, "day_seed": day_seed,
+            "time_jitter_minutes": 15, "duration_jitter_fraction": .2, "duration_jitter_max_minutes": 15,
+            "temperature_warmup_seconds": CONTROL_SECONDS, "original_plan": deepcopy(plan),
+        }
+        session["generator"]["limits"].append(
+            "Each session is one independently varied day of the routine, without supplementary episodes. "
+            "Days are not calendar dates and differ only in timings, durations and compatible object choices.")
+        yield session
+        accepted += 1
+        if accepted == days:
+            return
+    raise ValueError("Could not generate enough distinct valid days from this routine. "
+                     "Check that its actions allow different timings or compatible objects.")
+
+
 def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, partition="source", stop_seconds=86400,
                      metered_use=False, _control_position=None, _temperature_warmup_seconds=0):
     """Sample an isolated virtual scene, retaining unknown intervals as unknown.

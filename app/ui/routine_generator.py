@@ -18,8 +18,8 @@ from har import storage
 from har.catalogue import load_catalogue
 from har.presence_policy import period_metered_requirement
 from har.routines import (
-    DEFAULT_MODEL, SOURCE_RUN_COUNT, example_plan, generate_session, generate_source_sessions,
-    resolve_plan,
+    DEFAULT_MODEL, SOURCE_RUN_COUNT, example_plan, generate_independent_days, generate_session,
+    generate_source_sessions, resolve_plan,
 )
 from har.runtime import current_runtime
 
@@ -129,8 +129,16 @@ class RoutineGeneratorWindow:
         self.seed = tk.StringVar(value="42")
         self.sample_seconds = tk.StringVar(value="60")
         self.partition = tk.StringVar(value="source")
-        ttk.Label(options, text="Sensor data is generated once per simulated minute.").grid(
-            row=0, column=0, sticky="w")
+        ttk.Label(options, text="Generate model samples sensor data once per simulated minute.").grid(
+            row=0, column=0, columnspan=5, sticky="w")
+        self.day_count = tk.StringVar(value="35")
+        self.day_sample_seconds = tk.StringVar(value="15")
+        ttk.Label(options, text="Dataset days:").grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Spinbox(options, from_=1, to=366, width=5, textvariable=self.day_count).grid(
+            row=1, column=1, sticky="w", padx=(4, 8), pady=(4, 0))
+        ttk.Label(options, text="Sample every (s):").grid(row=1, column=2, sticky="w", pady=(4, 0))
+        ttk.Spinbox(options, from_=10, to=300, width=5, textvariable=self.day_sample_seconds).grid(
+            row=1, column=3, sticky="w", padx=(4, 8), pady=(4, 0))
         self.train_after_save = tk.BooleanVar(value=True)
         actions = ttk.Frame(self.window, padding=10)
         actions.grid(row=4, column=0, sticky="ew")
@@ -149,6 +157,10 @@ class RoutineGeneratorWindow:
             self.buttons.append(button)
             if callback == self.generate:
                 self.generate_button = button
+        self.generate_days_button = ttk.Button(options, text="Generate independent days (no training)",
+                                               command=lambda: self._safe(self.generate_days))
+        self.generate_days_button.grid(row=1, column=4, sticky="w", pady=(4, 0))
+        self.buttons.append(self.generate_days_button)
         self.status = tk.StringVar(value="Start with a description or a saved routine.")
         ttk.Label(self.window, textvariable=self.status, wraplength=850, padding=(10, 0, 10, 10)).grid(
             row=5, column=0, sticky="ew")
@@ -395,15 +407,27 @@ class RoutineGeneratorWindow:
         self._worker(lambda: suggest_plan(description, scene, catalogue, api_key=api_key,
                                           model=model, activity_names=activities, allow_new_activities=allow_new), success)
 
-    def generate(self):
+    def generate_days(self):
+        try:
+            days, sample = int(self.day_count.get()), int(self.day_sample_seconds.get())
+        except ValueError:
+            raise ValueError("Enter whole numbers for dataset days and sample interval.") from None
+        if not 1 <= days <= 366:
+            raise ValueError("Number of days must be an integer between 1 and 366.")
+        if not 10 <= sample <= 300:
+            raise ValueError("Sample interval must be an integer between 10 and 300 seconds.")
+        self.generate(days=days, sample_seconds=sample)
+
+    def generate(self, *, days=None, sample_seconds=None):
         self._input_diagnostics = None
         plan = self.validate()
         self._diagnostic_plan = deepcopy(plan)
         scene, catalogue = self._scene(), deepcopy(self.catalogue)
-        seed, sample = int(self.seed.get()), int(self.sample_seconds.get())
-        partition, planning = self.partition.get(), deepcopy(self.planning)
+        seed = int(self.seed.get())
+        sample = int(self.sample_seconds.get()) if sample_seconds is None else sample_seconds
+        partition, planning = ("source" if days else self.partition.get()), deepcopy(self.planning)
         planning["allow_new_activities"] = self.allow_new_activities.get()
-        train_after = self.train_after_save.get() and partition == "source"
+        train_after = not days and self.train_after_save.get() and partition == "source"
         cancelled = self._cancelled
         if train_after:
             self._show_loading()
@@ -414,11 +438,15 @@ class RoutineGeneratorWindow:
             # The archive is only an identity/name index here. Expand a previous
             # recording only if this exact simulation needs to be reused.
             sessions = {item["session_id"]: item for item in storage.list_session_metadata()}
-            generated = (generate_source_sessions(plan, scene, catalogue, seed=seed, sample_seconds=sample,
-                                                  metered_use=True)
-                         if train_after else
-                         [generate_session(plan, scene, catalogue, seed=seed,
-                                           sample_seconds=sample, partition=partition)])
+            if days:
+                generated = generate_independent_days(plan, scene, catalogue, days=days, seed=seed,
+                                                      sample_seconds=sample, metered_use=True)
+            elif train_after:
+                generated = generate_source_sessions(plan, scene, catalogue, seed=seed, sample_seconds=sample,
+                                                     metered_use=True)
+            else:
+                generated = [generate_session(plan, scene, catalogue, seed=seed,
+                                              sample_seconds=sample, partition=partition)]
             paths, identifiers, count, reused = [], [], 0, 0
             for session in generated:
                 if cancelled.is_set():
@@ -463,12 +491,21 @@ class RoutineGeneratorWindow:
                 if train_after:
                     self._train_and_try(scene["har_config"]["house_id"], result["sessions"], result["models"],
                                         source_session_ids=result["source_session_ids"])
+                elif days:
+                    saved = len(result["paths"]) - result["reused"]
+                    self.status.set(f"{len(result['paths'])} independent days for {house_name}: {saved} saved, "
+                                    f"{result['reused']} identical days reused, {result['frames']} observations "
+                                    f"sampled every {sample} s, seed {seed}. No model was trained.")
                 else:
                     prefix = ("Reused the identical saved session" if result["reused"]
                               else f"Saved {result['frames']} synthetic observations")
                     self.status.set(f"{prefix}: {result['paths'][0]}. "
                                     "Use Generate model & try on map for automatic source generation and training.")
+        house_name = self._active_house_name()
         self._worker(job, success)
+        if days:
+            self.status.set(f"Generating {days} independent days for {house_name}, sampled every {sample} s. "
+                            "You can continue using the simulator.")
         if train_after:
             self.status.set(f"Generating {SOURCE_RUN_COUNT} varied source runs and their virtual sensor readings. "
                             "RF + Gradient Boosting training and activation will follow automatically.")

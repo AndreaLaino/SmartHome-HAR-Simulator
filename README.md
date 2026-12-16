@@ -260,6 +260,14 @@ allowed windows and includes the generated observation digest in the run identit
 This allows fixed-time passive-object routines to produce distinct source runs;
 changed profile observations create a new run instead of conflicting with an old
 saved simulation. Earlier version-2 and version-3 experiment boundaries remain readable.
+**Generate independent days (no training)** saves a dataset of separate days
+instead: by default 35 sessions sampled every 15 seconds, each one day of the
+routine with its own seed and the same time and duration variation as source
+runs (up to 15 minutes and 20%). No supplementary experiments are appended and
+no model is trained. Day seeds combine the routine seed with the house identity,
+so two houses generated with the same seed do not repeat the same timetable.
+Each session records its day index, day seed and original plan, so recordings
+can be split by day for experiments. Days have no calendar date.
 Regenerate the source examples and train a new model to apply the broader clock
 coverage; retraining only the older examples keeps their original timetable bias.
 Training uses this generated batch and preserves older recordings.
