@@ -440,6 +440,37 @@ class CategoryStorageTests(unittest.TestCase):
         self.assertEqual(storage.read_json(path), upgraded)
         self.assertEqual(catalogue.load_catalogue(), upgraded)
 
+    def test_loading_a_dictionary_without_laptop_adds_it_and_keeps_existing_mappings(self):
+        dictionary = catalogue.default_catalogue()
+        del dictionary["device_types"]["Laptop"]
+        del dictionary["device_types"]["Toaster"]  # trimmed on purpose: an older built-in stays absent
+        dictionary["device_types"]["Microwave"] = ["Device_Cleaning"]
+        dictionary["device_types"]["TV"] = []
+        path = storage.ensure_data() / "catalogue.json"
+        storage.atomic_json(path, dictionary)
+
+        upgraded = catalogue.load_catalogue()
+
+        self.assertEqual(upgraded["device_types"]["Laptop"], ["Device_Computer", "Device_Entertainment"])
+        self.assertNotIn("Toaster", upgraded["device_types"])
+        self.assertEqual(upgraded["device_types"]["Microwave"], ["Device_Cleaning"])
+        self.assertEqual(upgraded["device_types"]["TV"], [])
+        self.assertEqual(storage.read_json(path), upgraded)
+
+    def test_laptop_upgrade_keeps_custom_spellings_and_needs_its_categories(self):
+        dictionary = catalogue.default_catalogue()
+        del dictionary["device_types"]["Laptop"]
+        dictionary["device_types"]["laptop"] = ["Device_Cooking"]
+        storage.atomic_json(storage.ensure_data() / "catalogue.json", dictionary)
+        upgraded = catalogue.load_catalogue()
+        self.assertEqual(upgraded["device_types"]["laptop"], ["Device_Cooking"])
+        self.assertNotIn("Laptop", upgraded["device_types"])
+
+        # A dictionary without the computer categories cannot map a laptop.
+        legacy = self.legacy_dictionary()
+        storage.atomic_json(storage.DATA_DIR / "catalogue.json", legacy)
+        self.assertNotIn("Laptop", catalogue.load_catalogue()["device_types"])
+
     def test_conflicting_legacy_and_current_shared_definitions_do_not_replace_the_file(self):
         path = storage.ensure_data() / "catalogue.json"
         for kind in ("device", "sensor"):

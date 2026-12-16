@@ -79,6 +79,22 @@ consumption_profiles = {
         }
     },
 
+    # Illustrative laptop load (not a measured trace): the Computer shape
+    # scaled to a 65 W charger.
+    "Laptop": {
+        "standby": 2.0,
+        "profile": {
+            0: 18.0,
+            15: 26.0,
+            30: 40.0,
+            45: 33.0,
+            60: 45.0,
+            75: 36.0,
+            90: 30.0,
+            105: 15.0,
+        }
+    },
+
     "Dishwasher": {
         "standby": 0,
         "profile": {
@@ -189,6 +205,7 @@ def get_device_consumption(device_name, device_type, current_timestamp, active_c
         "Coffee_Machine": False,
         "Oven": False,
         "Computer": False,
+        "Laptop": False,
     }
     repeat = bool(repeat_by_type.get(device_type, False))
 

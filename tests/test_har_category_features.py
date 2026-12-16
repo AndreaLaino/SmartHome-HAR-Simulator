@@ -275,6 +275,20 @@ class TransferDeviceTypeTests(unittest.TestCase):
             self.assertIn(kind, device.FIXTURE_TYPES)
             self.assertEqual(device.get_device_params(kind), {"power": None, "min_consumption": None, "max_consumption": None})
 
+    def test_laptop_is_an_electrical_device_with_the_computer_categories(self):
+        self.assertIn("Laptop", device.DEVICE_TYPES)
+        self.assertNotIn("Laptop", device.FIXTURE_TYPES)
+        params = device.get_device_params("Laptop")
+        self.assertEqual(params, {"power": 65, "min_consumption": 15, "max_consumption": 65})
+        self.assertLess(params["power"], device.get_device_params("Computer")["power"])
+        self.assertEqual(categories_for({"type": "Laptop"}, "device", default_catalogue()),
+                         categories_for({"type": "Computer"}, "device", default_catalogue()))
+        self.assertEqual(categories_for({"type": "laptop"}, "device", default_catalogue()),
+                         ["Device_Computer", "Device_Entertainment"])
+        groups = device.device_types_by_category(default_catalogue())
+        self.assertIn("Laptop", groups["Device_Computer"])
+        self.assertIn("Laptop", groups["Device_Entertainment"])
+
     def test_device_creation_dropdown_contains_the_target_types_and_existing_lights(self):
         dialog = device.DeviceDialog.__new__(device.DeviceDialog)
         with patch.object(device.tk, "Label"), patch.object(device.tk, "Entry"), \
@@ -315,7 +329,7 @@ class TransferDeviceTypeTests(unittest.TestCase):
 
         self.assertEqual({kind for types in groups.values() for kind in types}, set(device.DEVICE_TYPES))
         self.assertEqual(groups["Device_Cooking"], ("Oven", "Microwave", "Toaster"))
-        self.assertEqual(groups["Device_Computer"], ("Computer",))
+        self.assertEqual(groups["Device_Computer"], ("Computer", "Laptop"))
         self.assertIn("Computer", groups["Device_Entertainment"])
         self.assertIn("TV", groups["Device_Entertainment"])
         self.assertIn("PlayStation", groups["Device_Entertainment"])

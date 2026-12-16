@@ -17,6 +17,9 @@ _CATEGORY_RENAMES = {
     )
     for suffix in suffixes
 }
+# Built-in types added after the first shared dictionaries were written. Loading
+# an existing dictionary adds them if missing; append new built-ins here too.
+_LATER_BUILT_IN_TYPES = {"device": ("Laptop",), "sensor": ()}
 
 
 def default_catalogue() -> dict:
@@ -53,6 +56,7 @@ def default_catalogue() -> dict:
             "PlayStation": ["Device_Entertainment"], "Console": ["Device_Entertainment"],
             "Computer": ["Device_Computer", "Device_Entertainment"],
             "PC": ["Device_Computer", "Device_Entertainment"],
+            "Laptop": ["Device_Computer", "Device_Entertainment"],
             "Washing_Machine": ["Device_Cleaning"], "Washing Machine": ["Device_Cleaning"],
             "Dishwasher": ["Device_Cleaning"], "Vacuum Cleaner": ["Device_Cleaning"],
             "Fridge": ["Device_FoodStorage"], "Freezer": ["Device_FoodStorage"],
@@ -146,8 +150,15 @@ def validate_catalogue(catalogue: dict) -> dict:
 
 
 def _current_catalogue(catalogue: dict) -> dict:
-    """Upgrade the shared dictionary without rewriting frozen training data."""
+    """Upgrade the shared dictionary without rewriting frozen training data.
+
+    Built-in types introduced after a dictionary was created (_LATER_BUILT_IN_TYPES)
+    are added when it lacks them and their categories exist. Existing mappings,
+    including custom and explicitly empty ones, are never changed, and older
+    built-in types missing from a trimmed dictionary are not restored.
+    """
     result = validate_catalogue(catalogue)
+    defaults = default_catalogue()
     for kind in ("device", "sensor"):
         definitions = result[f"{kind}_categories"]
         for before, after in _CATEGORY_RENAMES.items():
@@ -156,6 +167,12 @@ def _current_catalogue(catalogue: dict) -> dict:
             if after in definitions and definitions[before] != definitions[after]:
                 raise ValueError(f"Conflicting category definitions: {before} and {after}.")
             definitions[after] = definitions.pop(before)
+        types = result[f"{kind}_types"]
+        known = {name.casefold() for name in types}
+        for object_type in _LATER_BUILT_IN_TYPES[kind]:
+            resolved = [category_name(name, kind, result) for name in defaults[f"{kind}_types"][object_type]]
+            if object_type.casefold() not in known and all(name in definitions for name in resolved):
+                types[object_type] = resolved
         for object_type, names in result[f"{kind}_types"].items():
             result[f"{kind}_types"][object_type] = validate_categories(names, kind, result)
     return result

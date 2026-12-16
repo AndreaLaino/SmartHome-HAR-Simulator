@@ -46,6 +46,7 @@ _DEVICE_SCORES = {
     "washing machine": {"Laundry": 6, "Bathroom": 2},
     "computer": {"Office": 4},
     "pc": {"Office": 4},
+    "laptop": {"Office": 4},
     "tv": {"Living room": 5},
     "television": {"Living room": 5},
     "playstation": {"Living room": 3},
@@ -306,7 +307,9 @@ def _classify_room(
     for (room_type, _keyword), count in keyword_counts.items():
         scores[room_type] += 2 * count
 
-    computer_count = device_counts["computer"] + device_counts["pc"]
+    # A laptop is workstation evidence like a desktop, so swapping one for the
+    # other does not change the recognized room type.
+    computer_count = device_counts["computer"] + device_counts["pc"] + device_counts["laptop"]
     desk_count = sum(
         count
         for (room_type, keyword), count in keyword_counts.items()
