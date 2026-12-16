@@ -113,6 +113,19 @@ class ExportHarDatasetTests(unittest.TestCase):
         self.assertEqual((bed["semantic_category"], bed["device_type"], bed["room"], bed["rated_power_w"]),
                          ("Device_Bed", "Bed", "unknown", ""))
 
+    def test_power_events_only_for_on_off_and_changes_of_a_tenth_of_rated_power(self):
+        # oven_1 is rated 1000 W (max consumption): on above 50 W, a new event after 100 W.
+        watts = [0.0, 800.0, 790.0, 880.0, 905.0, 30.0, 20.0, None, 0.0]
+        item = session("s3", "Home_C")
+        item["generator"] = {"kind": "daily-routine", "seed": 1, "sample_seconds": 60}
+        item["frames"] = [frame(60.0 * index, 60.0 * index, ["cooking"], [] if value is None else [value], 1.0, 0.0)
+                          for index, value in enumerate(watts)]
+        meter = [row["value"] for row, _activity in export_har_dataset.session_events(item)
+                 if row["sensor_id"] == "meter_7"]
+        self.assertEqual(meter, ["0", "800", "905", "30", "", "0"])
+        presence = [row for row, _activity in export_har_dataset.session_events(item) if row["sensor_id"] == "PIR_01"]
+        self.assertEqual(len(presence), 1)  # unchanged binary readings are still reported once
+
     def test_activity_intervals_end_at_unknown_frames_and_new_episodes(self):
         self.assertEqual(self.run_main("--session", "s1", "-o", str(self.output))[0], 0)
         intervals = read_rows(self.output / "activities.csv")

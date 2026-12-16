@@ -514,7 +514,10 @@ replaces it, `--session` and `--partition` narrow the selection, `--archive`
 reads another session folder). `events.csv` has one row each time a sensor's
 reading changes: original sensor ID, sensor category, measurement and unit,
 room type, the device or fixture it observes with its type and category, rated
-power, and the value. An empty value is a missing reading, not zero. The
+power, and the value. A power reading becomes an event only when the device
+turns on or off (5% of its rated power) or changes by at least 10% of its rated
+power, so a running appliance's small fluctuations do not repeat the same event.
+An empty value is a missing reading, not zero. The
 ground truth stays out of that file: `activities.csv` lists the activity
 intervals and `events_with_activity.csv` repeats the events with a
 `true_activity` column for reading and reports. `sensors.csv` describes each
@@ -523,6 +526,46 @@ meanings. Sessions have no calendar date, so times are a day number plus
 HH:MM:SS. Each supplementary experiment of the routine generator restarts the
 scene and is numbered as a separate `episode`, after the recorded routine
 (episode 0).
+
+`python scripts/build_window_dataset.py --house "<house A>" --house "<house B>"`
+turns days saved with **Generate independent days (no training)** into
+fixed-window tables for machine learning, in
+`saves/har_datasets/windows_<date>_<time>/` (`--window-seconds` changes the
+default 60 s windows; `-o`, `--force` and `--archive` work as above). Other
+recordings are ignored. In `windows_semantic.csv` each row is one window and
+the feature columns are fixed in advance by the category dictionary, so they
+are identical for every house. There is one group per device category (meter
+available, share of samples observed, share of samples on, mean and maximum
+power divided by the device's rated power) and one per room type and sensor
+category (available, observed, share of active samples and activations;
+temperature uses its scaled mean and change). An `available` column of 0 means
+the house has no such sensor; `observed` 0 means it is installed but has no
+readings. Sensor IDs, house names, labels and times of day are not features.
+`windows_raw_ids.csv` describes the same windows by original sensor ID with raw
+values, for comparing ID-based and semantic inputs; sensors of other houses are
+left empty. The `activity` column is the majority label of the window's
+samples, empty when unknown. Each window keeps its session, day and seeds, so
+train/test splits can keep whole days together. `metadata.json` records the
+column meanings, each house's sensor grouping, the window counts and the
+sessions used.
+
+`python scripts/run_har_experiments.py --dataset saves/har_datasets/<folder>
+--house-a "<house A>" --house-b "<house B>"` runs the HAR experiments on such a
+dataset and writes them to `saves/har_experiments/<dataset>_<date>_<time>/`.
+Only windows with a known activity are used. Days are split per house as in
+cross-validation by day: by default 5 repetitions (`--repeats`), each testing a
+different 20% of the days (`--test-share`) after a seeded shuffle (`--seed`), so
+every day is tested once and a day's windows never span training and test.
+Logistic Regression, Random Forest and Gradient Boosting (`--model` to choose)
+are trained on A's or B's training days and tested on the test days of the same
+house (E1 within-home) and, without retraining, of the other house (E2
+cross-home). The same runs use raw sensor-ID columns (E3) and semantic columns
+without smart meters or without presence sensors (E4). `summary.csv` has
+accuracy, balanced accuracy and macro-F1 (mean and standard deviation over
+repetitions), `per_activity.csv` precision, recall and F1, `confusion_matrices.csv`
+the matrices summed over repetitions, `report.md` readable tables, and
+`results.json` the splits, seeds and every evaluation. These are results on
+simulated days, not measurements on real people.
 
 ## Editor And Simulation Controls
 

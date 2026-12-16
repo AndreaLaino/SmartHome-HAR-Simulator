@@ -4,7 +4,10 @@
 Each row of events.csv is one sensor reading when its value changes, with the
 sensor's original ID and its meaning in the shared category dictionary: the
 semantic category (a meter takes the category of the device it measures), the
-room type, the measurement and the unit. The ground-truth activity is kept out
+room type, the measurement and the unit. A power reading becomes an event only
+when the measured device turns on or off, or when its power changes by at least
+10% of the rated power since the last event, so that small fluctuations of a
+running appliance do not repeat the same event. The ground-truth activity is kept out
 of events.csv: activities.csv lists the annotated intervals, and
 events_with_activity.csv repeats the events with a true_activity column for
 reading and reporting. sensors.csv describes each sensor once and metadata.json
@@ -40,8 +43,12 @@ from har.features import _known_categories, _room_at, number  # noqa: E402
 from har.temporal import DAY_SECONDS  # noqa: E402
 from models import is_fixture  # noqa: E402
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 NO_ACTIVITY = "no_activity"
+# A device counts as on above this share of its rated power.
+POWER_ON_THRESHOLD = 0.05
+# A running device's power is reported again after changing by this share of its rated power.
+POWER_EVENT_STEP = 0.10
 SENSOR_COLUMNS = ["house", "sensor_id", "sensor_type", "modality", "measurement", "unit", "room",
                   "device_id", "device_type", "semantic_category", "rated_power_w"]
 EVENT_COLUMNS = ["house", "session_id", "episode", "episode_kind", "day", "time", "elapsed_seconds",
@@ -66,7 +73,9 @@ COLUMN_NOTES = {
     "semantic_category": "Category of the observed device or fixture (several joined by '|'), "
                          "otherwise the sensor category.",
     "rated_power_w": "Rated power of the observed electrical device in watts, if known.",
-    "value": "Reading at that moment. An empty cell is a missing reading, which differs from 0.",
+    "value": "Reading at that moment. An empty cell is a missing reading, which differs from 0. Power is "
+             f"reported when the device turns on or off (above {POWER_ON_THRESHOLD:.0%} of rated power) or "
+             f"changes by at least {POWER_EVENT_STEP:.0%} of rated power since the last reported value.",
     "true_activity": f"Ground truth: activities joined by '|', '{NO_ACTIVITY}' when the person did nothing "
                      "labelled, empty when the activity is unknown. Not a recognizer input.",
 }
@@ -133,6 +142,29 @@ def sensor_reading(sensor, observations, catalogue):
     return value
 
 
+def _power_reference(sensor, frame, catalogue):
+    """Rated power of the device a power sensor measures: 0 when unknown, None for other sensors."""
+    categories = _known_categories(sensor, "sensor", catalogue)
+    if not categories or catalogue["sensor_categories"][categories[0]]["measurement"] != "power":
+        return None
+    device = next((item for item in frame.get("devices", []) if item["name"] == sensor.get("associated_device")),
+                  None)
+    if device is None or is_fixture(device):
+        return 0.0
+    return max(number(device.get("power")), number(device.get("max_consumption")))
+
+
+def _power_changed(previous, value, rated):
+    """Whether a power reading differs enough from the last reported one to be a new event."""
+    if previous is None or value is None:
+        return previous is not value
+    if rated > 0:
+        threshold = POWER_ON_THRESHOLD * rated
+        return (previous > threshold) != (value > threshold) or abs(value - previous) >= POWER_EVENT_STEP * rated
+    # Without a rated power: on/off, or a change of 10% of the last reported value.
+    return (previous > 0) != (value > 0) or abs(value - previous) >= POWER_EVENT_STEP * abs(previous)
+
+
 def _episode_starts(session):
     """Supplementary generator experiments restart the scene, like Manual after Reset."""
     generator = session.get("generator")
@@ -187,8 +219,10 @@ def session_events(session):
         for sensor in frame.get("sensors", []):
             value = sensor_reading(sensor, observations, catalogue)
             name = sensor["name"]
-            if name in previous and previous[name] == value:
-                continue
+            if name in previous:
+                rated = _power_reference(sensor, frame, catalogue)
+                if previous[name] == value or (rated is not None and not _power_changed(previous[name], value, rated)):
+                    continue
             previous[name] = value
             description = sensor_description(sensor, frame, catalogue)
             row = {"house": house, "session_id": session["session_id"], "episode": episode,
@@ -333,7 +367,8 @@ def export(sessions, output: Path, *, archive: Path | None = None, replace=False
             "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "source_archive": str(archive) if archive is not None else None,
             "files": {
-                "events.csv": "Recognizer inputs: one row per sensor reading change, without activities.",
+                "events.csv": "Recognizer inputs: one row per sensor reading change (power: on/off or a change of "
+                              f"at least {POWER_EVENT_STEP:.0%} of rated power), without activities.",
                 "events_with_activity.csv": "The same events with the ground-truth activity, for reading and reports.",
                 "activities.csv": "Ground-truth activity intervals.",
                 "sensors.csv": "Static semantic description of each sensor.",
