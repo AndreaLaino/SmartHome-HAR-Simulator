@@ -524,6 +524,28 @@ HH:MM:SS. Each supplementary experiment of the routine generator restarts the
 scene and is numbered as a separate `episode`, after the recorded routine
 (episode 0).
 
+`python scripts/build_window_dataset.py --house "<house A>" --house "<house B>"`
+turns days saved with **Generate independent days (no training)** into
+fixed-window tables for machine learning, in
+`saves/har_datasets/windows_<date>_<time>/` (`--window-seconds` changes the
+default 60 s windows; `-o`, `--force` and `--archive` work as above). Other
+recordings are ignored. In `windows_semantic.csv` each row is one window and
+the feature columns are fixed in advance by the category dictionary, so they
+are identical for every house. There is one group per device category (meter
+available, share of samples observed, share of samples on, mean and maximum
+power divided by the device's rated power) and one per room type and sensor
+category (available, observed, share of active samples and activations;
+temperature uses its scaled mean and change). An `available` column of 0 means
+the house has no such sensor; `observed` 0 means it is installed but has no
+readings. Sensor IDs, house names, labels and times of day are not features.
+`windows_raw_ids.csv` describes the same windows by original sensor ID with raw
+values, for comparing ID-based and semantic inputs; sensors of other houses are
+left empty. The `activity` column is the majority label of the window's
+samples, empty when unknown. Each window keeps its session, day and seeds, so
+train/test splits can keep whole days together. `metadata.json` records the
+column meanings, each house's sensor grouping, the window counts and the
+sessions used.
+
 ## Editor And Simulation Controls
 
 Personal preferences are available from the `Settings` menu. They control the
