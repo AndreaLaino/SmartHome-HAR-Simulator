@@ -13,6 +13,7 @@ from tkinter import ttk, messagebox
 from tkinter.scrolledtext import ScrolledText
 
 from app.io.safe_dialog import ask_open_file, ask_save_file
+from app.ui.status_text import fixed_status_box
 from app.ui.theme import apply_theme_tree
 from har import storage
 from har.catalogue import load_catalogue
@@ -162,8 +163,8 @@ class RoutineGeneratorWindow:
         self.generate_days_button.grid(row=1, column=4, sticky="w", pady=(4, 0))
         self.buttons.append(self.generate_days_button)
         self.status = tk.StringVar(value="Start with a description or a saved routine.")
-        ttk.Label(self.window, textvariable=self.status, wraplength=850, padding=(10, 0, 10, 10)).grid(
-            row=5, column=0, sticky="ew")
+        self.status_box = fixed_status_box(self.window, self.status)
+        self.status_box.grid(row=5, column=0, sticky="ew", padx=10, pady=(0, 10))
         self.description.insert("1.0", "Student: wakes up at 06:30, has breakfast at 07:00, leaves at 08:30, "
                                 "returns at 17:00 and uses the computer until 19:00. "
                                 "Relaxes after dinner. Suggest any missing durations and list them in the assumptions.")

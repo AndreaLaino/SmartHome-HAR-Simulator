@@ -15,6 +15,7 @@ import tkinter as tk
 import uuid
 from tkinter import ttk, simpledialog
 
+from app.ui.status_text import fixed_status_box
 from app.ui.theme import apply_theme_tree
 
 
@@ -277,8 +278,8 @@ class LearnedHARWindow:
                              (self.train_tab, "3 · Train & evaluate")):
             self.tabs.add(frame, text=title)
         self.status = tk.StringVar(value="Categories are object descriptions, not activity assignments.")
-        ttk.Label(self.window, textvariable=self.status, wraplength=1050,
-                  padding=12).grid(row=2, column=0, sticky="ew")
+        self.status_box = fixed_status_box(self.window, self.status)
+        self.status_box.grid(row=2, column=0, sticky="ew", padx=12, pady=12)
         self._build_categories()
         self._build_recording()
         self._build_training()

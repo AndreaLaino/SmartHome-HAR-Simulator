@@ -685,6 +685,105 @@ class TkSmokeTests(unittest.TestCase):
         self.assertTrue(all(str(button.cget("state")) == "normal" for button in routine.buttons))
         self.assertEqual(har_storage.list_sessions(), [])
 
+    def test_routine_generator_long_gemini_error_keeps_layout_and_buttons_clickable(self):
+        from app.ui.routine_generator import open_routine_generator
+        from har.routine_llm import InvalidRoutineProposal
+        from har.routines import example_plan
+        from har.runtime import current_runtime
+
+        self.load_home()
+        routine = open_routine_generator(self.ctx)
+        self.addCleanup(routine.close)
+        routine.window.geometry("1120x800")
+        routine.window.deiconify()
+        routine.window.lift()
+        self.pump()
+
+        def layout():
+            return [(widget.winfo_rootx(), widget.winfo_rooty(), widget.winfo_width(), widget.winfo_height())
+                    for widget in (*routine.buttons, routine.tabs, routine.status_box)]
+
+        before = layout()
+        message = "Period 3: the proposed appliance needs a covering PIR and measured power. " * 60
+        plan = example_plan(current_runtime(self.ctx), routine.catalogue)
+        routine.api_key.set("FAKE")
+        with patch("har.routine_llm.suggest_plan",
+                   side_effect=InvalidRoutineProposal(plan, "test-model", message)):
+            routine.propose()
+            deadline = time.monotonic() + 5
+            while routine._busy and time.monotonic() < deadline:
+                self.pump()
+                time.sleep(.01)
+        self.pump()
+        self.assertFalse(routine._busy)
+        self.assertIn(message.strip(), routine.status.get())
+        self.assertEqual(routine.status_box.get("1.0", "end-1c"), routine.status.get())
+        self.assertEqual(layout(), before)
+        window_bottom = routine.window.winfo_rooty() + routine.window.winfo_height()
+        for button in routine.buttons:
+            self.assertEqual(str(button.cget("state")), "normal")
+            self.assertLessEqual(button.winfo_rooty() + button.winfo_height(), window_bottom)
+            x = button.winfo_rootx() + button.winfo_width() // 2
+            y = button.winfo_rooty() + button.winfo_height() // 2
+            self.assertIs(routine.window.winfo_containing(x, y), button)
+        load = routine.buttons[1]
+        with patch("app.ui.routine_generator.ask_open_file", return_value="") as ask:
+            load.event_generate("<ButtonPress-1>", x=load.winfo_width() // 2, y=load.winfo_height() // 2)
+            load.event_generate("<ButtonRelease-1>", x=load.winfo_width() // 2, y=load.winfo_height() // 2)
+            self.pump()
+        ask.assert_called_once()
+        # The loading modal withdraws this window; its Text is refreshed only once shown again.
+        shown = routine.status_box.get("1.0", "end-1c")
+        routine.window.withdraw()
+        self.pump()
+        routine.status.set("Updated while the loading window owns focus.")
+        self.pump()
+        self.assertEqual(routine.status_box.get("1.0", "end-1c"), shown)
+        routine.window.deiconify()
+        self.pump()
+        self.assertEqual(routine.status_box.get("1.0", "end-1c"), "Updated while the loading window owns focus.")
+
+    def test_long_status_messages_do_not_move_controls_in_har_windows(self):
+        from tkinter import ttk
+        from app.ui.har_comparison import open_house_comparison
+        from app.ui.learned_har import open_learned_har
+
+        def controls(top):
+            found, pending = [], [top]
+            while pending:
+                widget = pending.pop()
+                pending.extend(widget.winfo_children())
+                if isinstance(widget, (ttk.Button, tk.Button, ttk.Checkbutton, tk.Checkbutton,
+                                       ttk.Combobox, ttk.Entry)) and widget.winfo_ismapped():
+                    found.append(widget)
+            return found
+
+        def assert_fixed(top, variable):
+            self.pump()
+            widgets = controls(top)
+            self.assertTrue(widgets)
+            before = [(widget.winfo_rootx(), widget.winfo_rooty(), widget.winfo_height()) for widget in widgets]
+            variable.set("A long error that previously wrapped over many lines. " * 60)
+            self.pump()
+            self.assertEqual([(widget.winfo_rootx(), widget.winfo_rooty(), widget.winfo_height())
+                              for widget in widgets], before)
+
+        self.load_home()
+        learned = open_learned_har(self.ctx)
+        learned.window.deiconify()
+        for index in range(3):
+            learned.tabs.select(index)
+            assert_fixed(learned.window, learned.status)
+        self.assertEqual(learned.status_box.get("1.0", "end-1c"), learned.status.get())
+        learned.close()
+        comparison = open_house_comparison(self.ctx)
+        comparison.window.deiconify()
+        assert_fixed(comparison.window, comparison.status)
+        comparison.close()
+        self.pump()
+        panel, _hat = self.open_training_panel()
+        assert_fixed(self.window, panel.status)
+
     def test_routine_activity_policy_blocks_new_proposals_until_enabled_and_registers_only_saved_examples(self):
         import json
         import threading
