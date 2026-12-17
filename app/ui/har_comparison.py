@@ -10,6 +10,7 @@ import threading
 import tkinter as tk
 from tkinter import ttk
 
+from app.ui.status_text import fixed_status_box
 from app.ui.theme import apply_theme_tree
 from har.inspection import TwoHouseProbe, house_from_csv, house_from_session
 from har.learning import ALGORITHM_NAMES
@@ -557,9 +558,8 @@ class HouseComparisonWindow:
         frame = ttk.Frame(self.window, padding=10)
         frame.grid(row=0, column=0, sticky="nsew")
         self.status = tk.StringVar(master=self.window, value="Loading saved houses and models…")
-        status_label = ttk.Label(self.window, textvariable=self.status, wraplength=1050, padding=10)
-        status_label.grid(row=1, column=0, sticky="ew")
-        status_label.bind("<Configure>", lambda event: status_label.configure(wraplength=max(250, event.width - 20)))
+        self.status_box = fixed_status_box(self.window, self.status)
+        self.status_box.grid(row=1, column=0, sticky="ew", padx=10, pady=10)
         self.panel = HouseComparisonPanel(self, frame)
         apply_theme_tree(self.window, "light")
         self._poll_job = self.window.after(100, self._poll)

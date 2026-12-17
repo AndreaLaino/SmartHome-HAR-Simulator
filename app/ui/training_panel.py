@@ -4,6 +4,7 @@ from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk
 
+from app.ui.status_text import fixed_status_box
 from app.ui.theme import apply_theme_tree, get_theme_palette
 from har import runtime, storage
 
@@ -84,7 +85,7 @@ class TrainingPanel:
         self.save_activity_button.grid(row=0, column=1, padx=6)
         ttk.Button(self.add_row, text="Cancel", command=self.add_row.grid_remove).grid(row=0, column=2)
         self.status = tk.StringVar(value="Select the true activities, then Record. No selection leaves observations unlabelled.")
-        self.status_label = ttk.Label(self.frame, textvariable=self.status, wraplength=650)
+        self.status_label = fixed_status_box(self.frame, self.status, height=2)
         self.status_label.grid(row=4, column=0, sticky="ew", pady=(5, 0))
         self.recording_text = tk.StringVar()
         self.recording_label = ttk.Label(self.frame, textvariable=self.recording_text, wraplength=650)
@@ -173,7 +174,6 @@ class TrainingPanel:
 
     def _resize(self, event):
         self.activity_canvas.itemconfigure(self._grid_item, width=event.width)
-        self.status_label.configure(wraplength=max(100, event.width))
         self.recording_label.configure(wraplength=max(100, event.width))
         self._layout_buttons()
 

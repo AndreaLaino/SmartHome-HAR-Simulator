@@ -18,6 +18,7 @@ from app.ui.learned_har import (
 )
 from har import catalogue, storage
 from models import Device, Sensor
+from tests.test_tk_smoke import pump_events
 
 
 class LearnedHARPresentationTests(unittest.TestCase):
@@ -184,8 +185,7 @@ class LearnedHARWindowTests(unittest.TestCase):
             self.root.destroy()
 
     def pump(self):
-        self.root.update_idletasks()
-        self.root.update()
+        pump_events(self.root)
         self.assertEqual(self.errors, [])
 
     def test_source_input_warning_is_displayed_on_tk_thread_before_fitting_can_continue(self):
