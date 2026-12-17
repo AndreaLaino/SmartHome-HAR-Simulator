@@ -262,8 +262,9 @@ changed profile observations create a new run instead of conflicting with an old
 saved simulation. Earlier version-2 and version-3 experiment boundaries remain readable.
 **Generate independent days (no training)** saves a dataset of separate days
 instead: by default 35 sessions sampled every 15 seconds, each one day of the
-routine with its own seed and the same time and duration variation as source
-runs (up to 15 minutes and 20%). No supplementary experiments are appended and
+routine with its own seed and the same start/end variation as source runs (up
+to 15 minutes), while durations vary by at most 20% and 5 minutes (source runs:
+15 minutes). No supplementary experiments are appended and
 no model is trained. Day seeds combine the routine seed with the house identity,
 so two houses generated with the same seed do not repeat the same timetable.
 Each session records its day index, day seed and original plan, so recordings
@@ -534,20 +535,35 @@ fixed-window tables for machine learning, in
 default 60 s windows; `-o`, `--force` and `--archive` work as above). Other
 recordings are ignored. In `windows_semantic.csv` each row is one window and
 the feature columns are fixed in advance by the category dictionary, so they
-are identical for every house. There is one group per device category (meter
-available, share of samples observed, share of samples on, mean and maximum
-power divided by the device's rated power) and one per room type and sensor
-category (available, observed, share of active samples and activations;
-temperature uses its scaled mean and change). An `available` column of 0 means
-the house has no such sensor; `observed` 0 means it is installed but has no
-readings. Sensor IDs, house names, labels and times of day are not features.
+are identical for every house. Each column is
+`<group>__<Sensor category>__<key>`, and every sensor appears in two views: by
+the category of the object it is linked to (a meter's device, the fixture under
+a weight sensor), so a toilet and a shower in one bathroom stay apart, and by
+room type, so a kitchen dishwasher and a bathroom washing machine stay apart
+although both are `Device_Cleaning`. Unlinked sensors such as PIRs and
+temperature appear only by room. Meter groups report availability, share of
+samples observed, share of the window with a device on, number of switch-ons,
+and mean and maximum power divided by the device's rated power; other groups
+report availability, observed share, share of the window with the sensor
+active and activations (temperature: scaled mean and change). A
+whole-house column gives the share of the window in which no presence
+sensor detects anyone (away, or in a room without presence sensors). Shares
+count every sample of the window; a sample without a reading is not on or
+active. An `available` column of 0 means the house has no such sensor;
+`observed` 0 means it is installed but has no readings. Sensor IDs, house names
+and labels are not features. Context columns follow them: time of day and a
+synthetic weekday (day 1 = Monday, since days have no date), each as sine and
+cosine. When a house was generated more than once with different settings,
+only its most recent generation is used and the older ones are listed in
+`metadata.json`.
 `windows_raw_ids.csv` describes the same windows by original sensor ID with raw
 values, for comparing ID-based and semantic inputs; sensors of other houses are
 left empty. The `activity` column is the majority label of the window's
 samples, empty when unknown. Each window keeps its session, day and seeds, so
 train/test splits can keep whole days together. `metadata.json` records the
 column meanings, each house's sensor grouping, the window counts and the
-sessions used.
+sessions used, and `features.md` describes every column and which sensors of
+each house feed each group.
 
 `python scripts/run_har_experiments.py --dataset saves/har_datasets/<folder>
 --house-a "<house A>" --house-b "<house B>"` runs the HAR experiments on such a
@@ -560,7 +576,10 @@ Logistic Regression, Random Forest and Gradient Boosting (`--model` to choose)
 are trained on A's or B's training days and tested on the test days of the same
 house (E1 within-home) and, without retraining, of the other house (E2
 cross-home). The same runs use raw sensor-ID columns (E3) and semantic columns
-without smart meters or without presence sensors (E4). `summary.csv` has
+without smart meters (`Sensor_Power`) or without presence sensors
+(`Sensor_Presence`) (E4). Every input also runs in
+a `_time` variant with the time-of-day and weekday context columns added, to
+show how much the time alone contributes. `summary.csv` has
 accuracy, balanced accuracy and macro-F1 (mean and standard deviation over
 repetitions), `per_activity.csv` precision, recall and F1, `confusion_matrices.csv`
 the matrices summed over repetitions, `report.md` readable tables, and
