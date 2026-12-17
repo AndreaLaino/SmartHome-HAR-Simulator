@@ -13,6 +13,7 @@ import sys
 import tempfile
 import time
 import tkinter as tk
+import _tkinter
 import unittest
 from contextlib import ExitStack
 from datetime import timedelta
@@ -50,6 +51,22 @@ from utils import set_pir_fov_transparency, set_pir_fov_visibility
 
 
 GUI_ENABLED = os.environ.get("SIMULATOR_GUI_TESTS") == "1"
+
+# On macOS, Tk never draws the withdrawn root of any later Tk interpreter in
+# the same process. After a layout change there (for example the timer panel
+# closing on Manual reset) Tk re-queues the same redraw forever, so update(),
+# which waits for an empty event queue, never returns. Process the pending
+# events one at a time instead, up to a limit that a normal pump never reaches.
+PUMP_EVENT_LIMIT = 2000
+
+
+def pump_events(root, limit=PUMP_EVENT_LIMIT):
+    """Process pending Tk events like update(), without waiting forever."""
+    root.update_idletasks()
+    flags = _tkinter.ALL_EVENTS | _tkinter.DONT_WAIT
+    for _ in range(limit):
+        if not root.tk.dooneevent(flags):
+            break
 
 SMOKE_SCENARIO = """Positions
 a,0,0
@@ -137,8 +154,7 @@ class TkSmokeTests(unittest.TestCase):
         self.window.destroy()
 
     def pump(self):
-        self.window.update_idletasks()
-        self.window.update()
+        pump_events(self.window)
         self.assertEqual(self.callback_errors, [], f"Tk callback errors: {self.callback_errors}")
 
     def load_home(self):

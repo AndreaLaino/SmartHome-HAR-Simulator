@@ -19,6 +19,7 @@ from har.demo import demo_sessions
 from har.inspection import TwoHouseProbe, house_from_session
 from har.learning import train_comparison
 from models import Device, Sensor
+from tests.test_tk_smoke import pump_events
 
 
 class _HARWindowTestSupport:
@@ -53,8 +54,7 @@ class _HARWindowTestSupport:
         self.pump()
 
     def pump(self):
-        self.root.update_idletasks()
-        self.root.update()
+        pump_events(self.root)
         self.assertEqual(self.errors, [])
 
     def wait(self):
