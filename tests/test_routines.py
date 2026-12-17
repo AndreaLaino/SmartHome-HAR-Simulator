@@ -252,6 +252,10 @@ class RoutineTests(unittest.TestCase):
                 self.assertEqual((period["labels"], period["mode"], period["category"]),
                                  (base["labels"], base["mode"], base["category"]))
                 self.assertLessEqual(abs(clock_seconds(period["start"]) - clock_seconds(base["start"])), 900)
+                durations = [clock_seconds(item["end"], end=True) - clock_seconds(item["start"])
+                             for item in (base, period)]
+                self.assertLessEqual(abs(durations[1] - durations[0]), 300)
+            self.assertEqual((metadata["version"], metadata["duration_jitter_max_minutes"]), (2, 5))
             starts.add(varied["periods"][0]["start"])
         self.assertGreater(len(starts), 1)
         again = list(generate_independent_days(plan(), scene(), self.catalogue, days=4, sample_seconds=300))

@@ -10,16 +10,22 @@ houses A and B:
 - E3 raw IDs vs semantic: E1/E2 with one column group per original sensor ID;
   sensors the training house does not have are ignored, and sensors missing in
   the test house read as 0;
-- E4 missing modality: E1/E2 without smart meters (Device_* columns) or without
-  presence sensors, removed from training and test alike.
+- E4 missing modality: E1/E2 without smart meters (Sensor_Power columns) or
+  without presence sensors (Sensor_Presence columns), removed from training
+  and test alike.
+
+Every input also runs in a "_time" variant that adds the dataset's context
+columns (time of day and synthetic weekday, as sine and cosine). Comparing an
+input with its variant shows how much the time alone contributes; datasets
+built before context columns existed run without the variants.
 
 Days are split per house, like k-fold cross-validation by day: a seeded shuffle
 orders each house's days, and each repetition takes the next block of about 20%
 of them as test days, so with 5 repetitions every day is tested exactly once
 (further repetitions start a new shuffle). Every window of a day stays on the
 same side.
-Only windows with a known activity are used. The activity, the time of day,
-the house and the window identity are never model inputs. Logistic Regression,
+Only windows with a known activity are used. The activity, the house and the
+window identity are never model inputs; the time is one only in "_time" inputs. Logistic Regression,
 Random Forest and Gradient Boosting are trained on the same rows.
 
 Metrics are accuracy, balanced accuracy and macro-F1 (mean and standard
@@ -63,14 +69,19 @@ MODELS = ("logistic_regression", "random_forest", "gradient_boosting")
 MODEL_NAMES = {"logistic_regression": "Logistic Regression", "random_forest": "Random Forest",
                "gradient_boosting": "Gradient Boosting"}
 # (input name, features, removed modality)
-INPUTS = (("semantic", "semantic", None), ("raw_ids", "raw_ids", None),
-          ("semantic_no_power", "semantic", "power"), ("semantic_no_presence", "semantic", "presence"))
-INPUT_NOTES = {
+BASE_INPUTS = (("semantic", "semantic", None), ("raw_ids", "raw_ids", None),
+               ("semantic_no_power", "semantic", "power"), ("semantic_no_presence", "semantic", "presence"))
+# (input name, features, removed modality, with context columns): each input without and with time.
+INPUTS = tuple((name + suffix, features, removed, timed) for name, features, removed in BASE_INPUTS
+               for suffix, timed in (("", False), ("_time", True)))
+BASE_NOTES = {
     "semantic": "Dictionary-fixed semantic columns, identical in both houses.",
     "raw_ids": "One column group per original sensor ID of the training house.",
-    "semantic_no_power": "Semantic columns without smart meters (all Device_* columns set to 0).",
+    "semantic_no_power": "Semantic columns without smart meters (all Sensor_Power columns set to 0).",
     "semantic_no_presence": "Semantic columns without presence sensors (all Sensor_Presence columns set to 0).",
 }
+INPUT_NOTES = {**BASE_NOTES, **{f"{name}_time": f"{note} Plus time of day and synthetic weekday (context columns)."
+                                for name, note in BASE_NOTES.items()}}
 
 
 def make_model(name, seed):
@@ -94,7 +105,9 @@ def experiment_name(features, removed, within):
 
 def masked_columns(columns, removed):
     if removed == "power":
-        return [column for column in columns if column.startswith("Device_")]
+        # Datasets of format 1 named meter columns <Device category>__<key>, without the sensor category.
+        return [column for column in columns if "__Sensor_Power__" in column
+                or (column.startswith("Device_") and column.count("__") == 1)]
     if removed == "presence":
         return [column for column in columns if "__Sensor_Presence__" in column]
     return []
@@ -172,6 +185,8 @@ def run(folder: Path, house_a: str, house_b: str, *, repeats=5, seed=0, test_sha
     labels = sorted(semantic["activity"].unique())
     semantic_columns = metadata["feature_columns"]
     raw_all = metadata["raw_feature_columns"]
+    context = list(metadata.get("context_columns") or [])
+    inputs = [item for item in INPUTS if context or not item[3]]
     evaluations, splits = [], []
     for repeat in range(repeats):
         split_seed = seed + repeat
@@ -180,7 +195,7 @@ def run(folder: Path, house_a: str, house_b: str, *, repeats=5, seed=0, test_sha
         for train_house in houses:
             train_days = set(split[train_house]["train"])
             train_rows = (semantic["house"] == train_house) & semantic["session_id"].isin(train_days)
-            for input_name, features, removed in INPUTS:
+            for input_name, features, removed, timed in inputs:
                 if features == "semantic":
                     table, columns = semantic, semantic_columns
                 else:
@@ -189,6 +204,8 @@ def run(folder: Path, house_a: str, house_b: str, *, repeats=5, seed=0, test_sha
                 x_train = table.loc[train_rows, columns].fillna(0).to_numpy(dtype=float)
                 if hidden:
                     x_train[:, [columns.index(column) for column in hidden]] = 0
+                if timed:
+                    x_train = np.hstack([x_train, semantic.loc[train_rows, context].fillna(0).to_numpy(dtype=float)])
                 y_train = semantic.loc[train_rows, "activity"].to_numpy()
                 for model_name in models:
                     model = make_model(model_name, split_seed).fit(x_train, y_train)
@@ -200,6 +217,8 @@ def run(folder: Path, house_a: str, house_b: str, *, repeats=5, seed=0, test_sha
                         x_test = table.loc[test_rows, columns].fillna(0).to_numpy(dtype=float)
                         if hidden:
                             x_test[:, [columns.index(column) for column in hidden]] = 0
+                        if timed:
+                            x_test = np.hstack([x_test, semantic.loc[test_rows, context].fillna(0).to_numpy(dtype=float)])
                         truth = semantic.loc[test_rows, "activity"].to_numpy()
                         result = evaluate(truth, model.predict(x_test), labels)
                         evaluations.append({
@@ -207,12 +226,13 @@ def run(folder: Path, house_a: str, house_b: str, *, repeats=5, seed=0, test_sha
                             "train_house": train_house, "test_house": test_house, "input": input_name,
                             "model": model_name, "repeat": repeat, "seed": split_seed,
                             "train_windows": int(train_rows.sum()), "train_days": len(train_days),
-                            "test_days": len(test_days), "features": len(columns),
+                            "test_days": len(test_days), "features": len(columns) + (len(context) if timed else 0),
                             "masked_features": len(hidden), **result})
                     if progress is not None:
                         progress(f"repeat {repeat + 1}/{repeats}: trained {MODEL_NAMES[model_name]} on "
                                  f"{train_house} ({input_name})")
     return {"labels": labels, "evaluations": evaluations, "splits": splits, "metadata": metadata,
+            "inputs": [item[0] for item in inputs],
             "windows": {house: semantic.loc[semantic["house"] == house, "activity"].value_counts().sort_index()
                         .to_dict() for house in houses}}
 
@@ -276,7 +296,10 @@ def markdown_report(result, summary, confusion, *, dataset, house_a, house_b, re
         "each house's days is the test set, and all windows of a day stay on one side. Cross-home tests use the "
         "other house's test days of the same repetition. Values are mean ± standard deviation over repetitions, "
         "in percent.",
-        "Inputs never include the activity, the time of day, the house or the window identity. "
+        "Inputs never include the activity, the house or the window identity. Inputs ending in `_time` add the "
+        "time of day and the synthetic weekday (sine and cosine); the others have no time. With a routine at "
+        "about the same hours every day, time alone can identify activities, so compare each input with its "
+        "`_time` variant. The dataset's `features.md` describes every column. "
         "Results come from synthetic simulated days, not from real people.",
         "",
         "Windows with a known activity: "
@@ -284,8 +307,10 @@ def markdown_report(result, summary, confusion, *, dataset, house_a, house_b, re
                     for house, counts in result["windows"].items()) + ".",
         "",
     ]
-    for title, inputs in (("E1/E2: semantic inputs", ["semantic"]), ("E3: raw sensor IDs", ["raw_ids"]),
-                          ("E4: missing modality", ["semantic_no_power", "semantic_no_presence"])):
+    for title, inputs in (("E1/E2: semantic inputs", ["semantic", "semantic_time"]),
+                          ("E3: raw sensor IDs", ["raw_ids", "raw_ids_time"]),
+                          ("E4: missing modality", ["semantic_no_power", "semantic_no_power_time",
+                                                    "semantic_no_presence", "semantic_no_presence_time"])):
         lines += [f"## {title}", "",
                   "| Input | Model | Train → test | Accuracy | Balanced accuracy | Macro-F1 |",
                   "|---|---|---|---|---|---|"]
@@ -297,9 +322,9 @@ def markdown_report(result, summary, confusion, *, dataset, house_a, house_b, re
         lines.append("")
     lines += ["## Confusion matrices (Random Forest, semantic inputs, summed over repetitions)", "",
               "Rows are true activities, columns predicted activities, values are windows.", ""]
-    chosen = confusion[(confusion["input"] == "semantic") & (confusion["model"] == "random_forest")]
-    for (train, test), part in chosen.groupby(["train_house", "test_house"], sort=False):
-        lines += [f"### {train} → {test}", "", "| True \\ predicted | " + " | ".join(labels) + " |",
+    chosen = confusion[confusion["input"].isin(["semantic", "semantic_time"]) & (confusion["model"] == "random_forest")]
+    for (name, train, test), part in chosen.groupby(["input", "train_house", "test_house"], sort=False):
+        lines += [f"### {name}: {train} → {test}", "", "| True \\ predicted | " + " | ".join(labels) + " |",
                   "|---|" + "---|" * len(labels)]
         for true in labels:
             cells = part[part["true_activity"] == true].set_index("predicted_activity")["windows"]
@@ -331,13 +356,16 @@ def write_outputs(result, output: Path, *, dataset, house_a, house_b, repeats, s
             "dataset": str(dataset), "dataset_built_at": result["metadata"].get("built_at"),
             "window_seconds": result["metadata"].get("window_seconds"),
             "houses": {"A": house_a, "B": house_b}, "repeats": repeats, "seed": seed, "test_share": test_share,
-            "models": {name: MODEL_NAMES[name] for name in models}, "inputs": INPUT_NOTES,
+            "models": {name: MODEL_NAMES[name] for name in models},
+            "inputs": {name: INPUT_NOTES[name] for name in result["inputs"]},
+            "context_columns": result["metadata"].get("context_columns") or [],
             "scikit_learn": sklearn.__version__, "labels": labels, "windows": result["windows"],
             "house_sensors": {house: result["metadata"]["houses"].get(house) for house in (house_a, house_b)},
             "checks": ["Training rows come only from the training house's training days.",
                        "Within-home test days never appear in training.",
                        "Cross-home tests use the other house's test days and never train on that house.",
-                       "Activity, time of day, house and window identity are not model inputs."],
+                       "Activity, house and window identity are not model inputs.",
+                       "Time of day and weekday are inputs only in the _time variants."],
             "splits": result["splits"], "evaluations": result["evaluations"],
         })
         previous = None
@@ -388,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Experiments not run: {error}", file=sys.stderr)
         return 1
     for _, row in summary.iterrows():
-        print(f"{row['experiment']:<24} {row['input']:<21} {MODEL_NAMES[row['model']]:<20} "
+        print(f"{row['experiment']:<24} {row['input']:<26} {MODEL_NAMES[row['model']]:<20} "
               f"{row['train_house']} -> {row['test_house']}: accuracy {100 * row['accuracy_mean']:.1f}%, "
               f"macro-F1 {100 * row['macro_f1_mean']:.1f}%")
     print(f"Saved results to {output}")

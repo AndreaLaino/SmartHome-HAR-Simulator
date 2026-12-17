@@ -5,14 +5,37 @@ Each row is one non-overlapping window (60 s by default) of one recorded day.
 windows_semantic.csv has the same feature columns for every house: they are
 fixed in advance from the shared category dictionary, never from sensor IDs.
 
-- Per device category (Device_Cooking, Device_Computer...): whether a meter
-  measures a device of that category, the share of samples with a reading,
-  the share of samples with the device on, and the mean and maximum power
-  normalized to the device's rated power.
-- Per room type and sensor category (kitchen x Sensor_Presence...): whether such
-  a sensor exists, the share of samples with a reading, the share of samples
-  with the sensor active and the number of activations; temperature uses the
-  mean normalized value and its change within the window instead.
+Every semantic column is <group>__<Sensor category>__<key>, and each sensor is
+described from two views:
+
+- Object view: the group is the category of the object the sensor is linked
+  to (Device_Cooking, Device_Toilet...). Meters measure the device's power;
+  weight, contact and similar sensors linked to an object describe its use.
+  A toilet and a shower in the same bathroom thus have separate columns.
+- Room view: the group is the room type of the sensor, or of its linked
+  object (kitchen, bathroom...). Meters are included, so a dishwasher in the
+  kitchen and a washing machine in the bathroom have separate room columns
+  even though both are Device_Cleaning.
+
+Meters (Sensor_Power) report whether a meter exists, the share of samples with
+a reading, the share of the window with a device on, the number of switch-ons,
+and the mean and maximum power normalized to the device's rated power. Other
+sensors report whether one exists, the share of samples with a reading, the
+share of the window with a sensor active and the number of activations;
+temperature uses its mean normalized value and its change within the window,
+and appears only in the room view.
+- For the whole house: the share of the window in which no presence sensor
+  detects anyone. It comes from the sensors, not from the routine, so it is
+  also 1 when the person is in a room without presence sensors.
+
+Shares of the window count every sample of the window; a sample without a
+reading is not counted as on or active.
+
+Context columns follow the features: time of day and weekday, each as sine and
+cosine so that 23:59 is close to 00:00. Days have no calendar date, so the
+weekday is synthetic: day 1 is a Monday, day 8 the next Monday. Context
+columns are not semantic features; experiments add them only in their "_time"
+variants.
 
 A missing sensor differs from a sensor that detects nothing: every group has an
 'available' column (0 when the house has no such sensor) and an 'observed'
@@ -27,6 +50,9 @@ The true activity of each window is the majority label of its samples; it is
 ground truth for training and evaluation, not an input. Windows whose majority
 is unknown keep an empty activity. Only sessions generated as independent days
 are used; each session is one day, which is the unit for train/test splits.
+When a house was generated more than once with different settings, only its
+most recent generation is used and the others are listed in metadata.json.
+features.md describes every column and the sensors behind each group.
 
 Example:
     python scripts/build_window_dataset.py --house "<house A>" --house "<house B>"
@@ -37,6 +63,8 @@ import argparse
 from collections import Counter
 import csv
 from datetime import datetime, timezone
+import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -53,13 +81,16 @@ from har.temporal import DAY_SECONDS  # noqa: E402
 from models import is_fixture  # noqa: E402
 from scripts.export_har_dataset import NO_ACTIVITY, _clock_text, _format_number, sensor_reading  # noqa: E402
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 DEFAULT_WINDOW_SECONDS = 60
 # A device counts as on above this share of its rated power.
 ON_THRESHOLD = 0.05
 POWER_CATEGORY = "Sensor_Power"
+PRESENCE_CATEGORY = "Sensor_Presence"
+HOUSE_PRESENCE_COLUMNS = ("house__Sensor_Presence__available", "house__Sensor_Presence__none_fraction")
+CONTEXT_COLUMNS = ("time_sin", "time_cos", "weekday_sin", "weekday_cos")
 LEVEL_MEASUREMENTS = {"temperature"}
-DEVICE_KEYS = ("available", "observed", "on_fraction", "power_norm_mean", "power_norm_max")
+DEVICE_KEYS = ("available", "observed", "on_fraction", "onsets", "power_norm_mean", "power_norm_max")
 STATE_KEYS = ("available", "observed", "active_fraction", "onsets")
 LEVEL_KEYS = ("available", "observed", "mean_norm", "delta_norm")
 RAW_KEYS = ("observed", "mean", "max", "active_fraction", "onsets")
@@ -79,35 +110,64 @@ COLUMN_NOTES = {
     "activity": f"Ground truth: majority label of the window's samples; '{NO_ACTIVITY}' when the person did "
                 "nothing labelled; empty when the majority is unknown. Not a model input.",
     "activity_purity": "Share of the window's samples that carry the majority label.",
-    "<Device category>__available": "1 when a meter measures a device of this category in the house, else 0.",
-    "<Device category>__observed": "Share of samples with a power reading for this category.",
-    "<Device category>__on_fraction": f"Share of observed samples with a device above {ON_THRESHOLD:.0%} "
-                                      "of its rated power.",
-    "<Device category>__power_norm_mean": "Mean over the window of the highest power/rated power ratio among "
-                                          "the category's devices.",
-    "<Device category>__power_norm_max": "Maximum of that ratio within the window.",
-    "<room>__<Sensor category>__available": "1 when the house has a sensor of this category in this room type.",
-    "<room>__<Sensor category>__observed": "Share of samples with a reading from those sensors.",
-    "<room>__<Sensor category>__active_fraction": "Share of observed samples in which at least one of those "
-                                                  "sensors reads above its minimum (presence, contact, load...).",
-    "<room>__<Sensor category>__onsets": "Number of changes from inactive to active, counted from the previous "
-                                         "sample, which may belong to the previous window.",
+    "<group>__Sensor_Power__available": "1 when a meter measures a device of this category (object view) or in "
+                                        "this room type (room view), else 0.",
+    "<group>__Sensor_Power__observed": "Share of samples with a power reading for this group.",
+    "<group>__Sensor_Power__on_fraction": f"Share of the window's samples with a device above {ON_THRESHOLD:.0%} "
+                                          "of its rated power; samples without a reading do not count as on.",
+    "<group>__Sensor_Power__onsets": "Number of switch-ons (off to on), counted from the previous sample, which "
+                                     "may belong to the previous window.",
+    "<group>__Sensor_Power__power_norm_mean": "Mean over the window of the highest power/rated power ratio among "
+                                              "the group's devices.",
+    "<group>__Sensor_Power__power_norm_max": "Maximum of that ratio within the window.",
+    "<group>__<Sensor category>__available": "1 when the house has a sensor of this category linked to an object "
+                                             "of this category (object view) or in this room type (room view).",
+    "<group>__<Sensor category>__observed": "Share of samples with a reading from those sensors.",
+    "<group>__<Sensor category>__active_fraction": "Share of the window's samples in which at least one of those "
+                                                   "sensors reads above its minimum (presence, contact, load...); "
+                                                   "samples without a reading do not count as active.",
+    "<group>__<Sensor category>__onsets": "Number of changes from inactive to active, counted from the previous "
+                                          "sample, which may belong to the previous window.",
     "<room>__Sensor_Temperature__mean_norm": "Mean temperature scaled to the sensor's configured range.",
     "<room>__Sensor_Temperature__delta_norm": "Last minus first scaled temperature within the window.",
+    "house__Sensor_Presence__available": "1 when the house has at least one presence sensor, else 0.",
+    "house__Sensor_Presence__none_fraction": "Share of the window's samples in which presence sensors have "
+                                             "readings and none detects anyone: the person may be away or in a "
+                                             "room without presence sensors. Derived from sensors, not from the "
+                                             "routine.",
+    "time_sin": "Context, not a semantic feature: sine of the time of day at the window start (24 h period).",
+    "time_cos": "Context, not a semantic feature: cosine of the time of day at the window start (24 h period).",
+    "weekday_sin": "Context, not a semantic feature: sine of the synthetic weekday (day 1 = Monday, 7 day period).",
+    "weekday_cos": "Context, not a semantic feature: cosine of the synthetic weekday (day 1 = Monday, 7 day period).",
     "<sensor_id>__<key>": "windows_raw_ids.csv only: raw readings of one original sensor (watts for meters).",
 }
 
 
+def _level(category, catalogue):
+    return catalogue["sensor_categories"][category]["measurement"] in LEVEL_MEASUREMENTS
+
+
+def _group_keys(category, catalogue):
+    if category == POWER_CATEGORY:
+        return DEVICE_KEYS
+    return LEVEL_KEYS if _level(category, catalogue) else STATE_KEYS
+
+
 def feature_columns(catalogue):
-    """Semantic feature columns, fixed by the category dictionary and the room types."""
-    columns = [f"{category}__{key}" for category in sorted(catalogue["device_categories"]) for key in DEVICE_KEYS]
-    for room in ROOMS:
-        for category in sorted(catalogue["sensor_categories"]):
-            if category == POWER_CATEGORY:
-                continue  # Power is described per device category.
-            measurement = catalogue["sensor_categories"][category]["measurement"]
-            keys = LEVEL_KEYS if measurement in LEVEL_MEASUREMENTS else STATE_KEYS
-            columns.extend(f"{room}__{category}__{key}" for key in keys)
+    """Semantic feature columns, fixed by the category dictionary and the room types.
+
+    Object view first (device category x sensor category; level measurements such as
+    temperature are room-only), then room view (room type x sensor category).
+    """
+    sensor_categories = sorted(catalogue["sensor_categories"])
+    object_categories = [category for category in sensor_categories if not _level(category, catalogue)]
+    columns = []
+    for group, categories in ([(device, object_categories) for device in sorted(catalogue["device_categories"])]
+                              + [(room, sensor_categories) for room in ROOMS]):
+        for category in categories:
+            columns.extend(f"{group}__{category}__{key}" for key in _group_keys(category, catalogue))
+    if PRESENCE_CATEGORY in catalogue["sensor_categories"]:
+        columns.extend(HOUSE_PRESENCE_COLUMNS)
     return columns
 
 
@@ -116,12 +176,17 @@ def _rated_power(device):
 
 
 def house_layout(frame, catalogue):
-    """Group the house's sensors by device category and by room type and sensor category."""
+    """Group the house's sensors by (object category or room type, sensor category).
+
+    power_groups hold (meter, rated power) pairs; state_groups hold the other sensors.
+    """
     devices = {device["name"]: device for device in frame.get("devices", [])}
-    device_groups, room_groups, raw, unused = {}, {}, {}, []
+    power_groups, state_groups, raw, unused, presence = {}, {}, {}, [], []
     for sensor in frame.get("sensors", []):
         categories = _known_categories(sensor, "sensor", catalogue)
         device = devices.get(sensor.get("associated_device"))
+        objects = _known_categories(device, "device", catalogue) if device is not None else []
+        room = _room_at(device if device is not None else sensor, frame.get("rooms", []))
         if POWER_CATEGORY in categories:
             if device is None or is_fixture(device):
                 unused.append(sensor["name"])  # A meter measuring no electrical device has no category.
@@ -129,14 +194,18 @@ def house_layout(frame, catalogue):
                 continue
             rated = _rated_power(device)
             raw[sensor["name"]] = (sensor, rated)
-            for category in _known_categories(device, "device", catalogue):
-                device_groups.setdefault(category, []).append((sensor, rated))
+            for group in [*objects, room]:
+                power_groups.setdefault((group, POWER_CATEGORY), []).append((sensor, rated))
             continue
         raw[sensor["name"]] = (sensor, None)
-        room = _room_at(device if device is not None else sensor, frame.get("rooms", []))
+        if PRESENCE_CATEGORY in categories:
+            presence.append(sensor)
         for category in categories:
-            room_groups.setdefault((room, category), []).append(sensor)
-    return {"device_groups": device_groups, "room_groups": room_groups, "raw": raw, "unused_meters": unused}
+            groups = [room] if _level(category, catalogue) else [*objects, room]
+            for group in groups:
+                state_groups.setdefault((group, category), []).append(sensor)
+    return {"power_groups": power_groups, "state_groups": state_groups, "raw": raw, "unused_meters": unused,
+            "presence_sensors": presence}
 
 
 def _scaled(value, sensor):
@@ -151,7 +220,7 @@ def _power_on(watts, rated):
 
 
 def device_sample(group, observations, catalogue):
-    """(observed, on, highest power/rated ratio) for one device category at one sample."""
+    """(observed, on, highest power/rated ratio) for one group of meters at one sample."""
     readings = [(sensor_reading(sensor, observations, catalogue), rated) for sensor, rated in group]
     readings = [(watts, rated) for watts, rated in readings if watts is not None]
     if not readings:
@@ -161,7 +230,7 @@ def device_sample(group, observations, catalogue):
 
 
 def room_sample(sensors, observations, catalogue):
-    """(observed, active, mean scaled value) for one room/sensor-category group at one sample."""
+    """(observed, active, mean scaled value) for one group of non-power sensors at one sample."""
     readings = [(sensor_reading(sensor, observations, catalogue), sensor) for sensor in sensors]
     readings = [(value, sensor) for value, sensor in readings if value is not None]
     if not readings:
@@ -202,7 +271,7 @@ class _Track:
             self.values.append(value)
 
     def state(self):
-        share = self.active / self.observed if self.observed else 0.0
+        share = self.active / self.count if self.count else 0.0
         return {"observed": self.observed / self.count if self.count else 0.0, "active_fraction": share,
                 "onsets": self.onsets}
 
@@ -228,28 +297,32 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
     frames = sorted(session["frames"], key=lambda frame: frame["time_seconds"])
     start = frames[0]["time_seconds"]
     clock_offset = (frames[0].get("clock_seconds", start) - start) % DAY_SECONDS
-    device_tracks = {category: _Track() for category in layout["device_groups"]}
-    room_tracks = {key: _Track() for key in layout["room_groups"]}
+    power_tracks = {key: _Track() for key in layout["power_groups"]}
+    state_tracks = {key: _Track() for key in layout["state_groups"]}
     raw_tracks = {name: _Track() for name in layout["raw"]}
+    presence = layout["presence_sensors"]
     windows = int((frames[-1]["time_seconds"] - start) // window_seconds)
     position = 0
     base = {"house": session["house_label"], "house_id": session["house_id"], "session_id": session["session_id"],
             "day": days["day_index"] + 1, "routine_seed": days["seed"], "day_seed": days["day_seed"]}
     for window in range(windows):
         end = start + (window + 1) * window_seconds
-        for track in (*device_tracks.values(), *room_tracks.values(), *raw_tracks.values()):
+        for track in (*power_tracks.values(), *state_tracks.values(), *raw_tracks.values()):
             track.reset()
-        tokens = []
+        tokens, nobody = [], 0
         while position < len(frames) and frames[position]["time_seconds"] < end:
             frame = frames[position]
             observations = frame.get("sensor_states", {})
             tokens.append(_label_token(frame.get("labels")))
-            for category, group in layout["device_groups"].items():
-                device_tracks[category].add(*device_sample(group, observations, catalogue))
-            for key, sensors in layout["room_groups"].items():
-                room_tracks[key].add(*room_sample(sensors, observations, catalogue))
+            for key, group in layout["power_groups"].items():
+                power_tracks[key].add(*device_sample(group, observations, catalogue))
+            for key, sensors in layout["state_groups"].items():
+                state_tracks[key].add(*room_sample(sensors, observations, catalogue))
             for name, (sensor, rated) in layout["raw"].items():
                 raw_tracks[name].add(*raw_sample(sensor, rated, observations, catalogue))
+            if presence:
+                observed, active, _value = room_sample(presence, observations, catalogue)
+                nobody += observed and not active
             position += 1
         if not tokens:
             continue
@@ -259,16 +332,18 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
                     "window_start_seconds": _format_number(clock), "samples": len(tokens),
                     "activity": label or "", "activity_purity": _format_number(purity)}
         features = dict.fromkeys(columns, 0)
-        for category, track in device_tracks.items():
-            values = track.values
-            features.update({f"{category}__available": 1, f"{category}__observed": track.state()["observed"],
-                             f"{category}__on_fraction": track.state()["active_fraction"],
-                             f"{category}__power_norm_mean": sum(values) / len(values) if values else 0.0,
-                             f"{category}__power_norm_max": max(values) if values else 0.0})
-        for (room, category), track in room_tracks.items():
-            prefix = f"{room}__{category}__"
+        for (group, category), track in power_tracks.items():
+            prefix, values, state = f"{group}__{category}__", track.values, track.state()
             if f"{prefix}available" not in features:
-                raise ValueError(f"No column for {room} {category}; the category dictionary changed.")
+                raise ValueError(f"No column for {group} {category}; the category dictionary changed.")
+            features.update({f"{prefix}available": 1, f"{prefix}observed": state["observed"],
+                             f"{prefix}on_fraction": state["active_fraction"], f"{prefix}onsets": state["onsets"],
+                             f"{prefix}power_norm_mean": sum(values) / len(values) if values else 0.0,
+                             f"{prefix}power_norm_max": max(values) if values else 0.0})
+        for (group, category), track in state_tracks.items():
+            prefix = f"{group}__{category}__"
+            if f"{prefix}available" not in features:
+                raise ValueError(f"No column for {group} {category}; the category dictionary changed.")
             features[f"{prefix}available"] = 1
             if f"{prefix}mean_norm" in features:
                 values = track.values
@@ -277,24 +352,29 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
                                  f"{prefix}delta_norm": values[-1] - values[0] if len(values) > 1 else 0.0})
             else:
                 features.update({f"{prefix}{key}": value for key, value in track.state().items()})
+        if presence and HOUSE_PRESENCE_COLUMNS[0] in features:
+            features.update(dict(zip(HOUSE_PRESENCE_COLUMNS, (1, nobody / len(tokens)))))
+        time_angle, weekday_angle = 2 * math.pi * clock / DAY_SECONDS, 2 * math.pi * (days["day_index"] % 7) / 7
+        context = dict(zip(CONTEXT_COLUMNS, (math.sin(time_angle), math.cos(time_angle),
+                                             math.sin(weekday_angle), math.cos(weekday_angle))))
         raw = dict.fromkeys(raw_columns, "")
         for name, track in raw_tracks.items():
             values = track.values
             raw.update({f"{name}__{key}": value for key, value in track.state().items()})
             raw.update({f"{name}__mean": sum(values) / len(values) if values else 0.0,
                         f"{name}__max": max(values) if values else 0.0})
-        yield ({**identity, **{name: _format_number(value) for name, value in features.items()}},
+        yield ({**identity, **{name: _format_number(value) for name, value in {**features, **context}.items()}},
                {**identity, **{name: value if value == "" else _format_number(value) for name, value in raw.items()}})
 
 
-def read_days(archive: Path, houses=()):
-    """Yield independent-day sessions of the selected houses, one at a time, and report skipped files."""
+def _independent_days(archive: Path, houses=()):
+    """Yield (path, data or None, error or None) for the selected houses' independent-day files."""
     wanted = {house.casefold() for house in houses}
     for path in sorted({*archive.glob("*.json"), *archive.glob("*/*.json")}):
         try:
             data = storage.read_json(path)
         except (OSError, ValueError, TypeError) as error:
-            yield None, (path, str(error))
+            yield path, None, str(error)
             continue
         if not isinstance(data, dict):
             continue
@@ -303,20 +383,151 @@ def read_days(archive: Path, houses=()):
             continue
         if wanted and str(data.get("house_label", "")).casefold() not in wanted and data.get("house_id") not in houses:
             continue
+        yield path, data, None
+
+
+def generation_key(session):
+    """House identity and settings shared by the days of one generation: all but the day number and day seed.
+
+    Day seeds depend on the house identity, so a house given a new identity starts a new generation.
+    """
+    days = session["generator"]["independent_days"]
+    return json.dumps({"house_id": session.get("house_id"),
+                       **{key: value for key, value in days.items() if key not in ("day_index", "day_seed")}},
+                      sort_keys=True)
+
+
+def latest_generations(archive: Path, houses=()):
+    """Most recent generation of each house, and a summary of the older ones that are left out."""
+    found = {}
+    for _path, data, error in _independent_days(archive, houses):
+        if error is None:
+            entry = found.setdefault(str(data.get("house_label")), {}).setdefault(
+                generation_key(data), {"days": 0, "created_at": ""})
+            entry["days"] += 1
+            entry["created_at"] = max(entry["created_at"], str(data.get("created_at", "")))
+    chosen, ignored = {}, []
+    for house, generations in found.items():
+        chosen[house] = max(generations, key=lambda key: generations[key]["created_at"])
+        for key, entry in generations.items():
+            if key != chosen[house]:
+                settings = json.loads(key)
+                settings.pop("original_plan", None)
+                ignored.append({"house": house, "days": entry["days"], "created_at": entry["created_at"],
+                                "settings": settings})
+    return chosen, sorted(ignored, key=lambda item: (item["house"].casefold(), item["created_at"]))
+
+
+def read_days(archive: Path, houses=(), generations=None):
+    """Yield independent-day sessions of the selected houses, one at a time, and report skipped files.
+
+    With generations ({house: generation key}), other generations are left out.
+    """
+    for path, data, error in _independent_days(archive, houses):
+        if error is not None:
+            yield None, (path, error)
+            continue
         try:
-            yield storage.validate_session(data), None
+            session = storage.validate_session(data)
         except (ValueError, TypeError) as error:
             yield None, (path, str(error))
+            continue
+        if generations is None or generations.get(session["house_label"]) == generation_key(session):
+            yield session, None
 
 
 def _layout_summary(layout):
-    return {
-        "device_categories": {category: [sensor["name"] for sensor, _ in group]
-                              for category, group in sorted(layout["device_groups"].items())},
-        "room_sensor_groups": {f"{room}__{category}": [sensor["name"] for sensor in sensors]
-                               for (room, category), sensors in sorted(layout["room_groups"].items())},
-        "meters_without_device": sorted(layout["unused_meters"]),
-    }
+    groups = {key: [sensor["name"] for sensor, _ in group] for key, group in layout["power_groups"].items()}
+    groups.update({key: [sensor["name"] for sensor in sensors] for key, sensors in layout["state_groups"].items()})
+
+    def view(rooms):
+        return {f"{group}__{category}": sorted(sensors)
+                for (group, category), sensors in sorted(groups.items()) if (group in ROOMS) == rooms}
+
+    return {"object_groups": view(False), "room_groups": view(True),
+            "meters_without_device": sorted(layout["unused_meters"])}
+
+
+def _table(rows, header=("Column", "Meaning")):
+    lines = ["| " + " | ".join(header) + " |", "|" + "---|" * len(header)]
+    lines += ["| " + " | ".join(str(cell).replace("|", "\\|") for cell in row) + " |" for row in rows]
+    return lines
+
+
+def features_markdown(metadata):
+    """Readable description of the dataset's columns and of the sensors behind each group."""
+    notes, houses = metadata["columns"], metadata["houses"]
+    columns = metadata["feature_columns"]
+    present = {group for house in houses.values() for view in ("object_groups", "room_groups")
+               for group in house[view]}
+    used = {column for column in columns if column.rsplit("__", 1)[0] in present}
+    used |= {column for column in columns if column.startswith("house__")}
+    lines = [
+        "# Window dataset: columns and features", "",
+        f"Built {metadata['built_at']} with {metadata['window_seconds']} s windows. A device counts as on above "
+        f"{metadata['on_threshold']:.0%} of its rated power.", "",
+        "## Where things are", "",
+        "- `windows_semantic.csv`: one row per window. Its columns, in order, are identity, label, semantic "
+        "features and context (time) columns, described below. Columns are identical for every house.",
+        "- `windows_raw_ids.csv`: the same windows described by original sensor IDs (input of experiment E3).",
+        "- `metadata.json`: the same descriptions in machine-readable form, the sessions used and the window counts.",
+        "- The `report.md` of `scripts/run_har_experiments.py` shows only results; the inputs of each experiment "
+        "are listed at the end of this file.", "",
+        "## Days and windows per house", "",
+    ]
+    lines += _table([(house, sum(item["house"] == house for item in metadata["sessions"]),
+                      ", ".join(f"{label or 'unknown'} {count}" for label, count in metadata["windows"][house].items()))
+                     for house in metadata["windows"]], ("House", "Days", "Windows per activity"))
+    if metadata.get("ignored_generations"):
+        lines += ["", "Older generations left out: " + "; ".join(
+            f"{item['house']} ({item['days']} days, created {item['created_at']})"
+            for item in metadata["ignored_generations"]) + "."]
+    lines += ["", "## 1. Identity and label (never model inputs)", ""]
+    lines += _table([(column, notes.get(column, "")) for column in
+                     [*metadata["identity_columns"], *metadata["label_columns"]]])
+    lines += ["", "## 2. Semantic features", "",
+              f"{len(columns)} columns, fixed in advance by the category dictionary. {len(used)} of them come from "
+              "sensors that at least one house has; the others are always 0 here and stay for other houses. "
+              "An `available` column of 0 means the house has no such sensor; `observed` 0 means it is installed "
+              "but has no readings.", "",
+              "Every column is `<group>__<Sensor category>__<key>`. Each sensor appears in two views: in the "
+              "object view the group is the category of the object it is linked to (a meter's device, the "
+              "fixture under a weight sensor...); in the room view it is the room type. Sensors not linked to an "
+              "object (such as PIRs) and temperature appear only in the room view.", "",
+              "Keys of meters (`Sensor_Power`):", ""]
+    lines += _table([(f"`{key}`", notes[f"<group>__Sensor_Power__{key}"]) for key in DEVICE_KEYS], ("Key", "Meaning"))
+    lines += ["", "Keys of other sensors (temperature uses `mean_norm` and `delta_norm` instead of "
+              "`active_fraction` and `onsets`):", ""]
+    lines += _table([(f"`{key}`", notes.get(f"<group>__<Sensor category>__{key}")
+                      or notes.get(f"<room>__Sensor_Temperature__{key}", ""))
+                     for key in dict.fromkeys([*STATE_KEYS, *LEVEL_KEYS])], ("Key", "Meaning"))
+    for title, view, label in (("2a. Object view", "object_groups", "Object and sensor category"),
+                               ("2b. Room view", "room_groups", "Room and sensor category")):
+        shown = sorted({group for house in houses.values() for group in house[view]})
+        lines += ["", f"### {title}", "", "Sensors of each group in each house (groups that no house has are "
+                  "omitted; their columns are always 0):", ""]
+        lines += _table([(group, *(", ".join(houses[house][view].get(group, [])) or "-" for house in houses))
+                         for group in shown], (label, *houses))
+    house_columns = [column for column in columns if column.startswith("house__")]
+    if house_columns:
+        lines += ["", "### 2c. Whole house", ""]
+        lines += _table([(column, notes[column]) for column in house_columns])
+    lines += ["", "## 3. Context columns (time)", "",
+              "Not semantic features: experiments add them only in the `_time` variants.", ""]
+    lines += _table([(column, notes[column]) for column in metadata.get("context_columns", [])])
+    lines += ["", "## 4. Raw-ID table", "",
+              "`windows_raw_ids.csv` has, for each original sensor, `<sensor_id>__<key>` with key "
+              + ", ".join(f"`{key}`" for key in RAW_KEYS) + ": raw values (watts for meters, 0/1 for presence). "
+              "A sensor that the house does not have is left empty.", "",
+              "## 5. Inputs of the experiments (scripts/run_har_experiments.py)", ""]
+    lines += _table([
+        ("`semantic`", "E1/E2", "Semantic features (sections 2a-2c)."),
+        ("`raw_ids`", "E3", "Raw-ID columns of the training house's sensors (section 4)."),
+        ("`semantic_no_power`", "E4", "Semantic features with every `Sensor_Power` column set to 0."),
+        ("`semantic_no_presence`", "E4", "Semantic features with every `Sensor_Presence` column set to 0."),
+        ("`<input>_time`", "same", "The same input plus the context columns of section 3."),
+    ], ("Input", "Experiment", "Columns"))
+    return "\n".join(lines) + "\n"
 
 
 def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WINDOW_SECONDS, replace=False) -> dict:
@@ -329,11 +540,12 @@ def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WIND
     temporary = Path(tempfile.mkdtemp(dir=output.parent, prefix=f".{output.name}.", suffix=".tmp"))
     try:
         columns = schema = None
-        raw_rows, sessions, layouts, skipped, simulations = [], [], {}, [], set()
+        raw_rows, sessions, layouts, skipped, simulations, day_numbers = [], [], {}, [], set(), set()
         counts = Counter()
+        generations, ignored = latest_generations(archive, houses)
         with (temporary / "windows_semantic.csv").open("w", newline="", encoding="utf-8") as file:
             writer = None
-            for session, problem in read_days(archive, houses):
+            for session, problem in read_days(archive, houses, generations):
                 if problem is not None:
                     skipped.append({"file": str(problem[0]), "error": problem[1]})
                     continue
@@ -343,7 +555,8 @@ def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WIND
                                for name in catalogue["sensor_categories"]})
                 if schema is None:
                     schema, columns = categories, feature_columns(catalogue)
-                    writer = csv.DictWriter(file, fieldnames=[*ID_COLUMNS, *LABEL_COLUMNS, *columns])
+                    writer = csv.DictWriter(file, fieldnames=[*ID_COLUMNS, *LABEL_COLUMNS, *columns,
+                                                              *CONTEXT_COLUMNS])
                     writer.writeheader()
                 elif categories != schema:
                     raise ValueError(f"Session {session['session_id']} uses a different category dictionary; "
@@ -352,6 +565,12 @@ def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WIND
                 if identity in simulations:
                     raise ValueError(f"Duplicated simulation {identity[1]} in {session['house_label']}.")
                 simulations.add(identity)
+                day_number = (session["house_label"], session["generator"]["independent_days"]["day_index"])
+                if day_number in day_numbers:
+                    raise ValueError(f"{session['house_label']} has day {day_number[1] + 1} more than once: the days "
+                                     "were generated twice with the same settings. Move one generation out of the "
+                                     "session folder or use --archive.")
+                day_numbers.add(day_number)
                 layout = house_layout(session["frames"][0], catalogue)
                 summary = _layout_summary(layout)
                 previous = layouts.setdefault(session["house_label"], summary)
@@ -384,6 +603,7 @@ def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WIND
             "files": {
                 "windows_semantic.csv": "One row per window; identical feature columns for every house.",
                 "windows_raw_ids.csv": "The same windows described by original sensor IDs and raw values.",
+                "features.md": "Readable description of every column and of each house's sensor groups.",
             },
             "rules": [
                 "Windows are consecutive and do not overlap; a day's incomplete last window is dropped.",
@@ -392,18 +612,23 @@ def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WIND
                 "readings has observed=0 and value columns 0.",
                 "Power is normalized to the measured device's rated power; meters without a device are not "
                 "part of the semantic features.",
-                "Labels, times of day, house and sensor identities are not part of the semantic feature columns.",
+                "Shares of the window count all its samples; a sample without a reading is not on or active.",
+                "Labels, house and sensor identities are not part of the semantic feature columns.",
+                "Time of day and the synthetic weekday (day 1 = Monday) are context columns, separate from the "
+                "semantic features.",
+                "Only the most recent generation of independent days of each house is used.",
             ],
             "columns": COLUMN_NOTES,
             "identity_columns": ID_COLUMNS, "label_columns": LABEL_COLUMNS,
-            "feature_columns": columns, "raw_feature_columns": raw_names,
+            "feature_columns": columns, "context_columns": list(CONTEXT_COLUMNS), "raw_feature_columns": raw_names,
             "houses": layouts,
             "windows": {house: dict(sorted((label, count) for (name, label), count in counts.items() if name == house))
                         for house in sorted(layouts)},
             "sessions": sorted(sessions, key=lambda item: (item["house"].casefold(), item["day"], item["session_id"])),
-            "skipped_files": skipped,
+            "skipped_files": skipped, "ignored_generations": ignored,
         }
         storage.atomic_json(temporary / "metadata.json", metadata)
+        (temporary / "features.md").write_text(features_markdown(metadata), encoding="utf-8")
         previous = None
         if output.exists():
             previous = output.with_name(f".{output.name}.previous")
@@ -444,6 +669,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for item in metadata["skipped_files"]:
         print(f"Skipped {Path(item['file']).name}: {item['error']}", file=sys.stderr)
+    for item in metadata["ignored_generations"]:
+        print(f"Older generation of {item['house']} left out: {item['days']} days, last created "
+              f"{item['created_at']}", file=sys.stderr)
     for house, windows in metadata["windows"].items():
         days = sum(item["house"] == house for item in metadata["sessions"])
         summary = ", ".join(f"{label} {count}" for label, count in windows.items())

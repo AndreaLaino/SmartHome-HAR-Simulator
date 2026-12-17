@@ -1,6 +1,7 @@
 """Fixed-window semantic feature tables built from recorded independent days."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from copy import deepcopy
 import csv
 import io
 import json
@@ -9,10 +10,11 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from har.catalogue import default_catalogue
-from scripts.build_window_dataset import build, feature_columns, main
+from scripts.build_window_dataset import CONTEXT_COLUMNS, build, feature_columns, main
 
 KITCHEN = {"room_type": "Kitchen", "polygon": [[0, 0], [100, 0], [100, 100], [0, 100]]}
 OFFICE = {"room_type": "Office", "polygon": [[200, 0], [300, 0], [300, 100], [200, 100]]}
+BATHROOM = {"room_type": "Bathroom", "polygon": [[0, 200], [100, 200], [100, 300], [0, 300]]}
 
 
 def home_a():
@@ -36,7 +38,8 @@ def home_b():
     return devices, sensors
 
 
-def day(session_id, house, layout, readings, *, index=0, generator=None, sample=30):
+def day(session_id, house, layout, readings, *, index=0, generator=None, sample=30,
+        created_at="2026-12-16T10:00:00+00:00"):
     """readings: one (labels, watts, presence) per sample, starting at midnight."""
     devices, sensors = layout
     meter, pir = sensors[0]["name"], sensors[1]["name"]
@@ -50,14 +53,14 @@ def day(session_id, house, layout, readings, *, index=0, generator=None, sample=
         "independent_days": {"version": 1, "seed": 42, "day_index": index, "count": 2, "day_seed": 1000 + index}}
     return {"schema_version": 1, "session_id": session_id, "simulation_session_id": f"sim-{session_id}",
             "house_id": f"id{house.replace('_', '')}", "house_label": house, "partition": "source",
-            "created_at": "2026-12-16T10:00:00+00:00", "provenance": "scripted-synthetic",
+            "created_at": created_at, "provenance": "scripted-synthetic",
             "catalogue": default_catalogue(), "generator": generator, "frames": frames}
 
 
 A_DAY = [  # 30 s samples: windows [0, 60), [60, 120), [120, 180); the last sample is an incomplete window.
     ([], 0.0, 0.0), ([], 0.0, 1.0),
     (["cooking"], 1000.0, 1.0), (["cooking"], 2000.0, 1.0),
-    (["cooking"], 50.0, 0.0), (None, None, None),
+    (["cooking"], 50.0, 1.0), (None, None, None),
     (None, 0.0, 0.0),
 ]
 B_DAY = [
@@ -100,12 +103,16 @@ class BuildWindowDatasetTests(unittest.TestCase):
             header = next(csv.reader(file))
         columns = feature_columns(default_catalogue())
         self.assertEqual(metadata["feature_columns"], columns)
-        self.assertEqual(header[-len(columns):], columns)
+        self.assertEqual(header[-len(columns) - len(CONTEXT_COLUMNS):], [*columns, *CONTEXT_COLUMNS])
+        self.assertEqual(metadata["context_columns"], list(CONTEXT_COLUMNS))
+        self.assertFalse(set(CONTEXT_COLUMNS) & set(columns))
         self.assertFalse(any(name in column for column in columns
                              for name in ("meter_7", "PIR_01", "plug_mw", "oven", "Microwave")))
         self.assertEqual(sorted({row["session_id"] for row in self.rows().values()}), ["a1", "b1"])
-        self.assertEqual(metadata["houses"]["Home_A"]["device_categories"], {"Device_Cooking": ["meter_7"]})
-        self.assertEqual(metadata["houses"]["Home_B"]["room_sensor_groups"], {"office__Sensor_Presence": ["PIR_office"]})
+        self.assertTrue(all(column.count("__") == 2 for column in columns))
+        self.assertEqual(metadata["houses"]["Home_A"]["object_groups"], {"Device_Cooking__Sensor_Power": ["meter_7"]})
+        self.assertEqual(metadata["houses"]["Home_B"]["room_groups"],
+                         {"kitchen__Sensor_Power": ["plug_mw"], "office__Sensor_Presence": ["PIR_office"]})
 
     def test_missing_sensor_differs_from_a_sensor_that_detects_nothing(self):
         build(self.archive, self.output)
@@ -128,14 +135,18 @@ class BuildWindowDatasetTests(unittest.TestCase):
         build(self.archive, self.output)
         rows = self.rows()
         a, b = rows[("Home_A", 1)], rows[("Home_B", 1)]
-        self.assertEqual((a["Device_Cooking__power_norm_mean"], a["Device_Cooking__power_norm_max"],
-                          a["Device_Cooking__on_fraction"]), ("0.75", "1", "1"))
-        self.assertEqual((b["Device_Cooking__power_norm_mean"], b["Device_Cooking__on_fraction"]), ("1", "1"))
+        cooking = "Device_Cooking__Sensor_Power__"
+        self.assertEqual((a[f"{cooking}power_norm_mean"], a[f"{cooking}power_norm_max"], a[f"{cooking}on_fraction"]),
+                         ("0.75", "1", "1"))
+        self.assertEqual((b[f"{cooking}power_norm_mean"], b[f"{cooking}on_fraction"]), ("1", "1"))
+        # The same meters in the room view.
+        self.assertEqual((a["kitchen__Sensor_Power__power_norm_mean"], b["kitchen__Sensor_Power__on_fraction"]),
+                         ("0.75", "1"))
         # 50 W of a 2000 W oven is below 5% of rated power: off, but still measured.
         tail = rows[("Home_A", 2)]
-        self.assertEqual((tail["Device_Cooking__on_fraction"], tail["Device_Cooking__observed"],
-                          tail["Device_Cooking__power_norm_mean"]), ("0", "0.5", "0.025"))
-        self.assertEqual(rows[("Home_A", 0)]["Device_Computer__available"], "0")
+        self.assertEqual((tail[f"{cooking}on_fraction"], tail[f"{cooking}observed"],
+                          tail[f"{cooking}power_norm_mean"]), ("0", "0.5", "0.025"))
+        self.assertEqual(rows[("Home_A", 0)]["Device_Computer__Sensor_Power__available"], "0")
 
     def test_labels_use_the_window_majority_and_unknown_stays_empty(self):
         build(self.archive, self.output)
@@ -153,6 +164,37 @@ class BuildWindowDatasetTests(unittest.TestCase):
         rows = self.rows()
         self.assertEqual(rows[("Home_A", 0)]["kitchen__Sensor_Presence__onsets"], "1")
         self.assertEqual(rows[("Home_A", 1)]["kitchen__Sensor_Presence__onsets"], "0")  # still active
+        self.assertEqual([rows[("Home_A", window)]["Device_Cooking__Sensor_Power__onsets"] for window in range(3)],
+                         ["0", "1", "0"])
+
+    def test_shares_cover_the_whole_window_and_missing_readings_are_not_active(self):
+        build(self.archive, self.output)
+        rows = self.rows()
+        # One active sample and one without a reading: active for half of the window.
+        tail = rows[("Home_A", 2)]
+        self.assertEqual((tail["kitchen__Sensor_Presence__observed"],
+                          tail["kitchen__Sensor_Presence__active_fraction"]), ("0.5", "0.5"))
+        self.assertEqual(rows[("Home_A", 0)]["kitchen__Sensor_Presence__active_fraction"], "0.5")
+
+    def test_house_presence_reports_windows_in_which_no_sensor_detects_anyone(self):
+        build(self.archive, self.output)
+        rows = self.rows()
+        self.assertEqual([rows[("Home_A", window)]["house__Sensor_Presence__none_fraction"] for window in range(3)],
+                         ["0.5", "0", "0"])
+        # Readings missing in both samples: not counted as "nobody".
+        self.assertEqual([rows[("Home_B", window)]["house__Sensor_Presence__none_fraction"] for window in range(3)],
+                         ["1", "1", "0"])
+        self.assertEqual(rows[("Home_B", 0)]["house__Sensor_Presence__available"], "1")
+
+    def test_time_and_synthetic_weekday_are_context_columns(self):
+        self.write(day("a-thu", "Home_A", home_a(), A_DAY, index=3))
+        build(self.archive, self.output)
+        rows = {(row["session_id"], int(row["window"])): row for row in read_rows(self.output / "windows_semantic.csv")}
+        first = rows[("a1", 0)]  # midnight of day 1, a Monday
+        self.assertEqual([first[column] for column in CONTEXT_COLUMNS], ["0", "1", "0", "1"])
+        self.assertEqual((rows[("a1", 1)]["time_sin"], rows[("a1", 1)]["time_cos"]), ("0.004", "1"))
+        thursday = rows[("a-thu", 0)]  # day 4
+        self.assertEqual((thursday["weekday_sin"], thursday["weekday_cos"]), ("0.434", "-0.901"))
 
     def test_raw_id_table_leaves_sensors_of_other_houses_empty(self):
         build(self.archive, self.output)
@@ -180,6 +222,76 @@ class BuildWindowDatasetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "different category dictionary"):
             build(self.archive, self.root / "third")
         self.assertFalse((self.root / "third").exists())
+
+    def test_objects_of_one_room_and_rooms_of_one_category_have_separate_columns(self):
+        devices = [{"name": "wc", "type": "Toilet", "x": 20.0, "y": 250.0, "object_kind": "fixture",
+                    "categories": ["Device_Toilet"]},
+                   {"name": "shower", "type": "Shower", "x": 80.0, "y": 250.0, "object_kind": "fixture",
+                    "categories": ["Device_WaterFixture"]},
+                   {"name": "dishwasher", "type": "Dishwasher", "x": 50.0, "y": 50.0, "power": 1800.0,
+                    "max_consumption": 1800.0, "categories": ["Device_Cleaning"]},
+                   {"name": "washer", "type": "Washing_Machine", "x": 50.0, "y": 280.0, "power": 500.0,
+                    "max_consumption": 500.0, "categories": ["Device_Cleaning"]}]
+        sensors = [{"name": f"{name}_{kind}", "type": kind, "x": 0.0, "y": 0.0, "min_val": 0.0,
+                    "max_val": 5000.0 if kind == "Smart Meter" else 1.0, "associated_device": name,
+                    "categories": ["Sensor_Power" if kind == "Smart Meter" else "Sensor_Weight"]}
+                   for name, kind in (("wc", "Weight"), ("shower", "Weight"), ("dishwasher", "Smart Meter"),
+                                      ("washer", "Smart Meter"))]
+        # Window 0: toilet and dishwasher; window 1: shower and washing machine.
+        samples = [(1.0, 0.0, 1800.0, 0.0)] * 2 + [(0.0, 1.0, 0.0, 500.0)] * 2
+        frames = [{"time_seconds": 30.0 * step, "clock_seconds": 30.0 * step, "labels": [],
+                   "rooms": [KITCHEN, BATHROOM], "devices": devices, "sensors": sensors,
+                   "sensor_states": {"wc_Weight": {"state": [wc]}, "shower_Weight": {"state": [shower]},
+                                     "dishwasher_Smart Meter": {"consumption": [dish]},
+                                     "washer_Smart Meter": {"consumption": [washer]}}}
+                  for step, (wc, shower, dish, washer) in enumerate([*samples, samples[-1]])]
+        session = day("c1", "Home_C", home_a(), A_DAY)
+        session["frames"] = frames
+        self.write(session)
+        metadata = build(self.archive, self.output, houses=["Home_C"])
+        rows = self.rows()
+        columns = ("Device_Toilet__Sensor_Weight__active_fraction", "Device_WaterFixture__Sensor_Weight__active_fraction",
+                   "kitchen__Sensor_Power__on_fraction", "bathroom__Sensor_Power__on_fraction",
+                   "Device_Cleaning__Sensor_Power__on_fraction", "bathroom__Sensor_Weight__active_fraction")
+        self.assertEqual([rows[("Home_C", 0)][column] for column in columns], ["1", "0", "1", "0", "1", "1"])
+        self.assertEqual([rows[("Home_C", 1)][column] for column in columns], ["0", "1", "0", "1", "1", "1"])
+        groups = metadata["houses"]["Home_C"]
+        self.assertEqual(groups["object_groups"]["Device_Cleaning__Sensor_Power"],
+                         ["dishwasher_Smart Meter", "washer_Smart Meter"])
+        self.assertEqual(groups["room_groups"]["bathroom__Sensor_Weight"], ["shower_Weight", "wc_Weight"])
+
+    def test_only_the_latest_generation_of_each_house_is_used(self):
+        newer = {"kind": "daily-routine", "seed": 9, "sample_seconds": 30, "plan": {"name": "Test routine"},
+                 "independent_days": {"version": 2, "seed": 42, "day_index": 0, "count": 1, "day_seed": 9,
+                                      "duration_jitter_max_minutes": 5}}
+        self.write(day("a-new", "Home_A", home_a(), A_DAY, generator=newer, created_at="2026-12-17T10:00:00+00:00"))
+        metadata = build(self.archive, self.output)
+        self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["a-new", "b1"])
+        self.assertEqual([(item["house"], item["days"]) for item in metadata["ignored_generations"]], [("Home_A", 1)])
+        self.assertEqual(metadata["ignored_generations"][0]["settings"]["version"], 1)
+        # The same settings generated twice would repeat day numbers.
+        twice = day("a-new-again", "Home_A", home_a(), A_DAY, generator=deepcopy(newer),
+                    created_at="2026-12-17T11:00:00+00:00")
+        self.write(twice)
+        with self.assertRaisesRegex(ValueError, "day 1 more than once"):
+            build(self.archive, self.root / "other")
+        # The same settings in a house given a new identity: a new generation, which replaces the old one.
+        renamed = day("a-renamed", "Home_A", home_a(), A_DAY, generator=deepcopy(newer),
+                      created_at="2026-12-17T12:00:00+00:00")
+        renamed["house_id"] = "new-identity"
+        self.write(renamed)
+        metadata = build(self.archive, self.root / "renamed")
+        self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["a-renamed", "b1"])
+        self.assertEqual(len(metadata["ignored_generations"]), 2)
+
+    def test_features_file_describes_columns_and_sensors(self):
+        build(self.archive, self.output)
+        text = (self.output / "features.md").read_text(encoding="utf-8")
+        self.assertIn("| Device_Cooking__Sensor_Power | meter_7 | plug_mw |", text)
+        self.assertIn("| kitchen__Sensor_Power | meter_7 | plug_mw |", text)
+        self.assertIn("| office__Sensor_Presence | - | PIR_office |", text)
+        for column in ("house__Sensor_Presence__none_fraction", "time_cos", "weekday_sin", "`onsets`", "`<input>_time`"):
+            self.assertIn(column, text)
 
     def test_existing_output_is_kept_unless_forced(self):
         output, errors = io.StringIO(), io.StringIO()

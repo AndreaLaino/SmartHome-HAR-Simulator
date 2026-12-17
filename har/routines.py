@@ -30,6 +30,8 @@ MODES = ("use", "start_cycle", "outside", "idle", "unknown")
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 SOURCE_RUN_COUNT = 9
 CONTROL_SECONDS = 15 * 60
+# Independent days vary each activity's duration by at most this much.
+INDEPENDENT_DAY_DURATION_JITTER_MINUTES = 5
 
 
 class PresencePlanError(ValueError):
@@ -269,8 +271,11 @@ def example_plan(runtime, catalogue):
                           "periods": periods}, catalogue)
 
 
-def _vary_plan(plan, rng):
-    """Vary action times within separate slots, retaining order and intentions."""
+def _vary_plan(plan, rng, *, duration_max_minutes=15):
+    """Vary action times within separate slots, retaining order and intentions.
+
+    Durations change by up to 20%, capped at duration_max_minutes.
+    """
     varied = deepcopy(plan)
     intervals = [(clock_seconds(p["start"]) // 60, clock_seconds(p["end"], end=True) // 60)
                  for p in plan["periods"]]
@@ -281,7 +286,8 @@ def _vary_plan(plan, rng):
             # occupy its entire duration in every independent synthetic run.
             # Vary attendance inside the original slot without moving any
             # observation beyond the user's explicit bounds.
-            duration = rng.randint(max(1, end - start - min(15, int((end - start) * .2))), end - start)
+            duration = rng.randint(max(1, end - start - min(duration_max_minutes, int((end - start) * .2))),
+                                   end - start)
             shifted = rng.randint(start, end - duration)
             period["start"] = f"{shifted // 60:02d}:{shifted % 60:02d}"
             stop = shifted + duration
@@ -290,7 +296,7 @@ def _vary_plan(plan, rng):
         left = (intervals[index - 1][1] + start) // 2 if index else 0
         right = (end + intervals[index + 1][0]) // 2 if index + 1 < len(intervals) else 1440
         duration = end - start
-        spread = min(15, int(duration * .2))
+        spread = min(duration_max_minutes, int(duration * .2))
         maximum = min(right - left, duration + spread)
         if period["mode"] == "start_cycle":
             maximum = min(maximum, int(period["cycle_minutes"]))
@@ -570,8 +576,9 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
 def generate_independent_days(plan, runtime, catalogue, *, days, seed=42, sample_seconds=60, metered_use=False):
     """Generate one varied day per session, for datasets split by day.
 
-    Every day applies the source-run time and duration variation to the
-    original plan with its own seed. No supplementary episodes are added and
+    Every day applies the source-run time variation to the original plan with
+    its own seed; durations vary by up to 20%, capped at
+    INDEPENDENT_DAY_DURATION_JITTER_MINUTES. No supplementary episodes are added and
     nothing is trained. Day seeds also depend on the house identity, so two
     houses generated with the same seed do not repeat the same timetable.
     """
@@ -584,7 +591,7 @@ def generate_independent_days(plan, runtime, catalogue, *, days, seed=42, sample
     house_id = storage.validate_house_config(runtime.get("har_config"))["house_id"]
     rng, traces, accepted = random.Random(f"independent-days-v1:{seed}:{house_id}"), set(), 0
     for _attempt in range(days * 20):
-        varied = _vary_plan(plan, rng)
+        varied = _vary_plan(plan, rng, duration_max_minutes=INDEPENDENT_DAY_DURATION_JITTER_MINUTES)
         day_seed = rng.randrange(2**32)
         try:
             session = generate_session(varied, runtime, catalogue, seed=day_seed, sample_seconds=sample_seconds,
@@ -601,8 +608,9 @@ def generate_independent_days(plan, runtime, catalogue, *, days, seed=42, sample
             continue
         traces.add(trace)
         session["generator"]["independent_days"] = {
-            "version": 1, "seed": seed, "day_index": accepted, "count": days, "day_seed": day_seed,
-            "time_jitter_minutes": 15, "duration_jitter_fraction": .2, "duration_jitter_max_minutes": 15,
+            "version": 2, "seed": seed, "day_index": accepted, "count": days, "day_seed": day_seed,
+            "time_jitter_minutes": 15, "duration_jitter_fraction": .2,
+            "duration_jitter_max_minutes": INDEPENDENT_DAY_DURATION_JITTER_MINUTES,
             "temperature_warmup_seconds": CONTROL_SECONDS, "original_plan": deepcopy(plan),
         }
         session["generator"]["limits"].append(
