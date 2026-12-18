@@ -13,9 +13,16 @@ events_with_activity.csv repeats the events with a true_activity column for
 reading and reporting. sensors.csv describes each sensor once and metadata.json
 records the sessions, generator seeds and column meanings.
 
-Sessions are read from the HAR archive (har_data/sessions) or --archive. They
-carry the simulated time of day but no calendar date, so timestamps are a day
-number within the session plus HH:MM:SS.
+Sessions are read from the HAR archive (har_data/sessions) or --archive. By
+default only days saved with "Generate independent days" are exported, from the
+most recent generation of each house, the same days that
+scripts/build_window_dataset.py uses; generation_day numbers them like the day
+column of the window dataset. Both scripts choose the generation in the same
+way and stop on an invalid day of it or a repeated day. --all-sessions exports
+every recorded session instead, and --session exports the chosen ones.
+Sessions carry the simulated time of day but no calendar date, so timestamps
+are a day number within the session plus HH:MM:SS. --force replaces only an
+export written earlier by this script that holds nothing else.
 
 Example:
     python scripts/export_har_dataset.py --house "<house name>"
@@ -28,7 +35,6 @@ import csv
 from datetime import datetime, timezone
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -42,8 +48,9 @@ from har import storage  # noqa: E402
 from har.features import _known_categories, _room_at, number  # noqa: E402
 from har.temporal import DAY_SECONDS  # noqa: E402
 from models import is_fixture  # noqa: E402
+from scripts.output_folder import check_destination, is_earlier_output, publish  # noqa: E402
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 NO_ACTIVITY = "no_activity"
 # A device counts as on above this share of its rated power.
 POWER_ON_THRESHOLD = 0.05
@@ -51,14 +58,18 @@ POWER_ON_THRESHOLD = 0.05
 POWER_EVENT_STEP = 0.10
 SENSOR_COLUMNS = ["house", "sensor_id", "sensor_type", "modality", "measurement", "unit", "room",
                   "device_id", "device_type", "semantic_category", "rated_power_w"]
-EVENT_COLUMNS = ["house", "session_id", "episode", "episode_kind", "day", "time", "elapsed_seconds",
+EVENT_COLUMNS = ["house", "session_id", "generation_day", "episode", "episode_kind", "day", "time", "elapsed_seconds",
                  *SENSOR_COLUMNS[1:], "value"]
-ACTIVITY_COLUMNS = ["house", "session_id", "episode", "episode_kind", "activity", "start_day", "start_time",
-                    "end_day", "end_time", "start_seconds", "end_seconds", "duration_seconds"]
+ACTIVITY_COLUMNS = ["house", "session_id", "generation_day", "episode", "episode_kind", "activity", "start_day",
+                    "start_time", "end_day", "end_time", "start_seconds", "end_seconds", "duration_seconds"]
 COLUMN_NOTES = {
+    "generation_day": "For days saved with Generate independent days: the day number within the generation, "
+                      "starting at 1, as in the day column of the window dataset. Empty for other sessions.",
     "episode": "0 for the recorded routine; each later number is a supplementary generator experiment "
                "that restarts the scene and the clock.",
-    "episode_kind": "routine, or the generator's experiment kind (for example isolated-action or time-matched-idle).",
+    "episode_kind": "routine, or the generator's experiment kind (for example isolated-action or time-matched-idle). "
+                    "Not a recognizer input: the kind of experiment can reveal the activity (an idle experiment "
+                    "has none).",
     "day": "Day number within the episode, starting at 1; it increases when the simulated clock passes midnight.",
     "time": "Simulated time of day, HH:MM:SS. Sessions have no calendar date.",
     "elapsed_seconds": "Simulated seconds since the start of the session.",
@@ -165,6 +176,37 @@ def _power_changed(previous, value, rated):
     return (previous > 0) != (value > 0) or abs(value - previous) >= POWER_EVENT_STEP * abs(previous)
 
 
+def _independent_days(session):
+    """The generator's record of a day saved with Generate independent days, or None."""
+    generator = session.get("generator")
+    days = generator.get("independent_days") if isinstance(generator, dict) else None
+    return days if isinstance(days, dict) else None
+
+
+def independent_day_error(session):
+    """Why a session saved as an independent day cannot be used as one, or None.
+
+    Checks what generations and day numbers rely on, beyond the session schema: a day number
+    and at least one recorded frame. Works on stored files and on validated sessions.
+    """
+    days = _independent_days(session)
+    if days is None:
+        return None
+    index = days.get("day_index")
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        return "its day number (day_index) is missing or invalid"
+    frames = session.get("frames")
+    if not isinstance(frames, list) or not frames:
+        return "it has no recorded frames"
+    return None
+
+
+def _generation_day(session):
+    """Day number within a generation of independent days, from 1; empty for other sessions."""
+    index = (_independent_days(session) or {}).get("day_index")
+    return index + 1 if isinstance(index, int) and not isinstance(index, bool) else ""
+
+
 def _episode_starts(session):
     """Supplementary generator experiments restart the scene, like Manual after Reset."""
     generator = session.get("generator")
@@ -210,7 +252,7 @@ def _sample_seconds(session):
 def session_events(session):
     """Yield (event row, true activity) whenever a sensor's reading changes."""
     catalogue = session["catalogue"]
-    house = session["house_label"]
+    house, generation_day = session["house_label"], _generation_day(session)
     previous, current_episode = {}, 0
     for frame, (episode, kind, day, clock) in zip(session["frames"], _session_clock(session)):
         if episode != current_episode:
@@ -225,8 +267,8 @@ def session_events(session):
                     continue
             previous[name] = value
             description = sensor_description(sensor, frame, catalogue)
-            row = {"house": house, "session_id": session["session_id"], "episode": episode,
-                   "episode_kind": kind, "day": day,
+            row = {"house": house, "session_id": session["session_id"], "generation_day": generation_day,
+                   "episode": episode, "episode_kind": kind, "day": day,
                    "time": _clock_text(clock), "elapsed_seconds": _format_number(frame["time_seconds"]),
                    **description, "value": _format_number(value)}
             yield row, _activity_text(frame.get("labels"))
@@ -248,12 +290,13 @@ def session_activities(session):
     activity still labelled on the last sample lasts one more sample period.
     """
     frames, positions = session["frames"], _session_clock(session)
-    step = _sample_seconds(session)
+    step, generation_day = _sample_seconds(session), _generation_day(session)
     open_since, intervals = {}, []
 
     def close(label, end_seconds, end):
         start_seconds, start = open_since.pop(label)
         intervals.append({"house": session["house_label"], "session_id": session["session_id"],
+                          "generation_day": generation_day,
                           "episode": start[0], "episode_kind": start[1], "activity": label,
                           "start_day": start[2], "start_time": _clock_text(start[3]),
                           "end_day": end[2], "end_time": _clock_text(end[3]),
@@ -282,6 +325,7 @@ def session_summary(session):
     generator = session.get("generator") if isinstance(session.get("generator"), dict) else {}
     batch = generator.get("source_batch") if isinstance(generator.get("source_batch"), dict) else {}
     plan = generator.get("plan") if isinstance(generator.get("plan"), dict) else {}
+    days = _independent_days(session) or {}
     frames = session["frames"]
     labels = Counter(label for frame in frames for label in (frame.get("labels") or ()))
     return {
@@ -289,10 +333,11 @@ def session_summary(session):
         "simulation_session_id": session.get("simulation_session_id", session["session_id"]),
         "house_id": session["house_id"], "house_label": session["house_label"],
         "partition": session["partition"], "provenance": session.get("provenance", "human-labelled"),
-        "recorded_at": session.get("created_at"),
+        "recorded_at": session.get("created_at"), "generation_day": _generation_day(session) or None,
         "generator": {key: value for key, value in {
             "kind": generator.get("kind"), "seed": generator.get("seed"),
             "sample_seconds": generator.get("sample_seconds"), "plan_name": plan.get("name"),
+            "routine_seed": days.get("seed"),
             "batch_seed": batch.get("seed"), "batch_index": batch.get("index"), "batch_count": batch.get("count"),
         }.items() if value is not None},
         "frames": len(frames),
@@ -308,13 +353,25 @@ def session_summary(session):
 
 
 def read_archive(archive: Path):
-    """Read session files from an archive folder; return sessions and unreadable files."""
+    """Read session files from an archive folder.
+
+    Returns the valid sessions and, for every other file, (path, error, its JSON object or None
+    when it could not be read), so that an invalid day can still be placed in its generation.
+    """
     sessions, skipped = [], []
     for path in sorted({*archive.glob("*.json"), *archive.glob("*/*.json")}):
+        data = None
         try:
-            sessions.append(storage.validate_session(storage.read_json(path)))
+            data = storage.read_json(path)
+            session = storage.validate_session(data)
         except (OSError, ValueError, TypeError) as error:
-            skipped.append((path, str(error)))
+            skipped.append((path, str(error), data))
+            continue
+        problem = independent_day_error(session)
+        if problem is not None:
+            skipped.append((path, f"Independent day not usable: {problem}", data))
+        else:
+            sessions.append(session)
     return sessions, skipped
 
 
@@ -328,6 +385,65 @@ def select_sessions(sessions, *, houses=(), session_ids=(), partition="all"):
                                                session["session_id"]))
 
 
+def matches_selection(data, *, houses=(), partition="all"):
+    """select_sessions' house and partition filter, for files that are not valid sessions."""
+    wanted = {house.casefold() for house in houses}
+    return ((not wanted or str(data.get("house_label", "")).casefold() in wanted or data.get("house_id") in houses)
+            and (partition == "all" or data.get("partition") == partition))
+
+
+def latest_generations(sessions, invalid=()):
+    """Keep the most recent generation of independent days of each house, as the window dataset does.
+
+    invalid holds (path, error, JSON object) for readable files that are not valid sessions, as
+    read_archive reports them. As in the window dataset, generations are chosen among all files,
+    and an invalid day of a chosen generation stops the export rather than being left out. Days
+    repeated within a generation are refused. Returns the kept sessions, in their order, and a
+    summary of the older generations.
+    """
+    # Imported here because build_window_dataset imports this module.
+    from scripts.build_window_dataset import choose_generations, generation_key, invalid_day_message
+
+    days = [session for session in sessions if _independent_days(session) is not None]
+    broken = [(path, error, data) for path, error, data in invalid
+              if isinstance(data, dict) and _independent_days(data) is not None]
+    chosen, ignored = choose_generations([*days, *(data for _path, _error, data in broken)])
+    for path, error, data in broken:
+        house = str(data.get("house_label"))
+        if chosen.get(house) == generation_key(data):
+            raise ValueError(invalid_day_message(path, house, error))
+    kept = [session for session in days if generation_key(session) == chosen[session["house_label"]]]
+    numbers, simulations = set(), set()
+    for session in kept:
+        number_key = (session["house_label"], _generation_day(session))
+        if number_key in numbers:
+            raise ValueError(f"{number_key[0]} has day {number_key[1]} more than once: the days were generated twice "
+                             "with the same settings. Move one generation out of the session folder or use --archive.")
+        simulation = (session["house_id"], session.get("simulation_session_id", session["session_id"]))
+        if simulation in simulations:
+            raise ValueError(f"Duplicated simulation {simulation[1]} in {session['house_label']}.")
+        numbers.add(number_key)
+        simulations.add(simulation)
+    return kept, ignored
+
+
+OUTPUT_FILES = ("events.csv", "events_with_activity.csv", "activities.csv", "sensors.csv")
+
+
+def _is_export_metadata(metadata) -> bool:
+    files = metadata.get("files")
+    return (type(metadata.get("format_version")) is int and "exported_at" in metadata
+            and isinstance(metadata.get("sessions"), list)
+            and isinstance(files, dict) and "events.csv" in files)
+
+
+def _check_destination(output: Path, replace: bool) -> None:
+    """A destination must be new or empty; --force replaces only an earlier export of this script."""
+    check_destination(output, replace, description="a sensor-event export",
+                      is_earlier=lambda folder: is_earlier_output(folder, "metadata.json", OUTPUT_FILES,
+                                                                  _is_export_metadata))
+
+
 def _write_csv(path, columns, rows):
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=columns)
@@ -335,17 +451,17 @@ def _write_csv(path, columns, rows):
         writer.writerows(rows)
 
 
-def export(sessions, output: Path, *, archive: Path | None = None, replace=False) -> dict:
+def export(sessions, output: Path, *, archive: Path | None = None, replace=False, selection=None,
+           ignored_generations=()) -> dict:
     """Write all tables to a temporary folder first; keep the previous export on failure."""
     if not sessions:
         raise ValueError("No sessions to export.")
-    if output.exists() and (not output.is_dir() or (any(output.iterdir()) and not replace)):
-        raise FileExistsError(f"{output} already exists; use --force to replace it.")
+    _check_destination(output, replace)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(dir=output.parent, prefix=f".{output.name}.", suffix=".tmp"))
     try:
         counts = Counter()
-        sensors = {}
+        sensors, conflicts = {}, set()
         with (temporary / "events.csv").open("w", newline="", encoding="utf-8") as inputs, \
                 (temporary / "events_with_activity.csv").open("w", newline="", encoding="utf-8") as labelled:
             input_writer = csv.DictWriter(inputs, fieldnames=EVENT_COLUMNS)
@@ -357,8 +473,9 @@ def export(sessions, output: Path, *, archive: Path | None = None, replace=False
                     input_writer.writerow(row)
                     labelled_writer.writerow({**row, "true_activity": activity})
                     counts["events"] += 1
-                    sensors.setdefault((row["house"], row["sensor_id"]),
-                                       {column: row[column] for column in SENSOR_COLUMNS})
+                    description = {column: row[column] for column in SENSOR_COLUMNS}
+                    if sensors.setdefault((row["house"], row["sensor_id"]), description) != description:
+                        conflicts.add((row["house"], row["sensor_id"]))
         activities = [row for session in sessions for row in session_activities(session)]
         _write_csv(temporary / "activities.csv", ACTIVITY_COLUMNS, activities)
         _write_csv(temporary / "sensors.csv", SENSOR_COLUMNS, sensors.values())
@@ -366,58 +483,91 @@ def export(sessions, output: Path, *, archive: Path | None = None, replace=False
             "format_version": FORMAT_VERSION,
             "exported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "source_archive": str(archive) if archive is not None else None,
+            "selection": selection, "ignored_generations": list(ignored_generations),
             "files": {
                 "events.csv": "Recognizer inputs: one row per sensor reading change (power: on/off or a change of "
-                              f"at least {POWER_EVENT_STEP:.0%} of rated power), without activities.",
+                              f"at least {POWER_EVENT_STEP:.0%} of rated power), without activities. Identifier "
+                              "and episode columns describe the row and are not inputs; see columns.",
                 "events_with_activity.csv": "The same events with the ground-truth activity, for reading and reports.",
                 "activities.csv": "Ground-truth activity intervals.",
                 "sensors.csv": "Static semantic description of each sensor.",
             },
             "columns": COLUMN_NOTES,
             "events": counts["events"], "activity_intervals": len(activities),
+            # The house changed between sessions: sensors.csv keeps the first description of these
+            # sensors, while each events.csv row carries the description of its own session.
+            "sensors_described_differently": [{"house": house, "sensor_id": sensor}
+                                              for house, sensor in sorted(conflicts)],
             "sessions": [session_summary(session) for session in sessions],
         }
         storage.atomic_json(temporary / "metadata.json", metadata)
-        previous = None
-        if output.exists():
-            previous = output.with_name(f".{output.name}.previous")
-            shutil.rmtree(previous, ignore_errors=True)
-            os.replace(output, previous)
-        os.replace(temporary, output)
-        if previous is not None:
-            shutil.rmtree(previous, ignore_errors=True)
+        publish(temporary, output, lambda: _check_destination(output, replace))
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
     return {"events": counts["events"], "activities": len(activities), "sensors": list(sensors.values()),
-            "sessions": len(sessions)}
+            "sessions": len(sessions), "conflicts": sorted(conflicts)}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Export recorded HAR sessions as semantic sensor-event CSV tables.")
     parser.add_argument("--house", action="append", default=[],
                         help="House name or ID to export; repeat for several (default: every house).")
-    parser.add_argument("--session", action="append", default=[], help="Session ID to export; repeat for several.")
+    parser.add_argument("--session", action="append", default=[],
+                        help="Session ID to export, of any kind; repeat for several.")
+    parser.add_argument("--all-sessions", action="store_true",
+                        help="Export every recorded session, not only the latest generation of independent days.")
     parser.add_argument("--partition", choices=("all", "source", "target"), default="all",
                         help="Only sessions recorded for training (source) or evaluation (target).")
     parser.add_argument("--archive", help="Folder of recorded sessions (default: har_data/sessions).")
     parser.add_argument("-o", "--output",
                         help="Destination folder (default: saves/har_datasets/<house>_<date>_<time>).")
-    parser.add_argument("--force", action="store_true", help="Replace an existing destination folder.")
+    parser.add_argument("--force", action="store_true",
+                        help="Replace an earlier export of this script in the destination folder.")
     args = parser.parse_args(argv)
 
     archive = Path(args.archive).expanduser() if args.archive else Path(storage.DATA_DIR) / "sessions"
     if not archive.is_dir():
         parser.error(f"Session folder not found: {archive}")
     sessions, skipped = read_archive(archive)
-    for path, error in skipped:
+    for path, error, _data in skipped:
         print(f"Skipped {path.name}: {error}", file=sys.stderr)
     selected = select_sessions(sessions, houses=args.house, session_ids=set(args.session),
                                partition=args.partition)
+    ignored, left_out, others = [], [], Counter()
+    if args.session:
+        selection = "sessions chosen with --session"
+    elif args.all_sessions:
+        selection = "every recorded session"
+    else:
+        selection = "latest generation of independent days of each house"
+        invalid = [item for item in skipped if isinstance(item[2], dict)
+                   and matches_selection(item[2], houses=args.house, partition=args.partition)]
+        houses = {session["house_label"] for session in selected}
+        try:
+            chosen, ignored = latest_generations(selected, invalid)
+        except ValueError as error:
+            print(f"Export failed: {error}", file=sys.stderr)
+            return 1
+        exported = {session["house_label"] for session in chosen}
+        left_out = sorted(houses - exported, key=str.casefold)
+        others = Counter(session["house_label"] for session in selected
+                         if session["house_label"] in exported and _independent_days(session) is None)
+        selected = chosen
+    for item in ignored:
+        print(f"Older generation of {item['house']} left out: {item['days']} days, last created "
+              f"{item['created_at']}", file=sys.stderr)
+    for house, count in sorted(others.items()):
+        print(f"{house}: {count} recorded sessions that are not independent days (Manual recordings or generator "
+              "source runs) left out; use --all-sessions to include them.", file=sys.stderr)
+    if left_out:
+        print(f"No independent days for {', '.join(left_out)}; use --all-sessions to export every recorded "
+              "session.", file=sys.stderr)
     if not selected:
-        houses = Counter(session["house_label"] for session in sessions)
-        available = ", ".join(f"{name} ({count})" for name, count in sorted(houses.items())) or "none"
-        print(f"No matching sessions. Houses with sessions: {available}.", file=sys.stderr)
+        if not left_out:
+            houses = Counter(session["house_label"] for session in sessions)
+            available = ", ".join(f"{name} ({count})" for name, count in sorted(houses.items())) or "none"
+            print(f"No matching sessions. Houses with sessions: {available}.", file=sys.stderr)
         return 1
     if args.output:
         output = Path(args.output).expanduser()
@@ -428,7 +578,8 @@ def main(argv: list[str] | None = None) -> int:
         safe = "".join(char if char.isalnum() or char in "-_" else "_" for char in label)
         output = PROJECT_ROOT / "saves" / "har_datasets" / f"{safe}_{stamp}"
     try:
-        result = export(selected, output, archive=archive, replace=args.force)
+        result = export(selected, output, archive=archive, replace=args.force, selection=selection,
+                        ignored_generations=ignored)
     except FileExistsError as error:
         parser.error(str(error))
     except (OSError, ValueError) as error:
@@ -439,6 +590,11 @@ def main(argv: list[str] | None = None) -> int:
     unplaced = sorted(row["sensor_id"] for row in result["sensors"] if row["room"] in ("unknown", "other"))
     if unplaced:
         print(f"Sensors without a recognized room type: {', '.join(unplaced)}", file=sys.stderr)
+    if result["conflicts"]:
+        print("Sensors described differently in different sessions (the house was edited between them): "
+              + ", ".join(f"{sensor} ({house})" for house, sensor in result["conflicts"])
+              + ". sensors.csv keeps the first description; each events.csv row has its own session's.",
+              file=sys.stderr)
     return 0
 
 

@@ -5,11 +5,14 @@ from copy import deepcopy
 import csv
 import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 
 from har.catalogue import default_catalogue
+from scripts import output_folder
 from scripts.build_window_dataset import CONTEXT_COLUMNS, build, feature_columns, main
 
 KITCHEN = {"room_type": "Kitchen", "polygon": [[0, 0], [100, 0], [100, 100], [0, 100]]}
@@ -284,6 +287,23 @@ class BuildWindowDatasetTests(unittest.TestCase):
         self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["a-renamed", "b1"])
         self.assertEqual(len(metadata["ignored_generations"]), 2)
 
+    def test_more_days_with_the_same_settings_join_the_generation(self):
+        # Asking for 3 days after 2 reuses the saved days and saves only the new one, with count 3.
+        added = day("a2", "Home_A", home_a(), A_DAY, index=1, created_at="2026-12-16T11:00:00+00:00")
+        added["generator"]["independent_days"]["count"] = 3
+        self.write(added)
+        metadata = build(self.archive, self.output)
+        self.assertEqual([(item["house"], item["day"]) for item in metadata["sessions"]],
+                         [("Home_A", 1), ("Home_A", 2), ("Home_B", 1)])
+        self.assertEqual(metadata["ignored_generations"], [])
+        # Days sampled at another interval are another generation, here the most recent one.
+        faster = day("a-15s", "Home_A", home_a(), A_DAY, sample=15, created_at="2026-12-16T12:00:00+00:00")
+        self.write(faster)
+        metadata = build(self.archive, self.root / "faster")
+        self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["a-15s", "b1"])
+        self.assertEqual([(item["house"], item["days"], item["settings"]["sample_seconds"])
+                          for item in metadata["ignored_generations"]], [("Home_A", 2, 30)])
+
     def test_features_file_describes_columns_and_sensors(self):
         build(self.archive, self.output)
         text = (self.output / "features.md").read_text(encoding="utf-8")
@@ -308,6 +328,70 @@ class BuildWindowDatasetTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             self.assertEqual(main(["--archive", str(self.archive), "--house", "Nowhere",
                                    "-o", str(self.root / "none")]), 1)
+
+    def test_force_replaces_only_an_earlier_dataset_and_puts_it_back_on_failure(self):
+        other = self.root / "notes"
+        other.mkdir()
+        (other / "notes.txt").write_text("keep me", encoding="utf-8")
+        with self.assertRaisesRegex(FileExistsError, "is not a window dataset"):
+            build(self.archive, other, replace=True)
+        self.assertEqual([path.name for path in other.iterdir()], ["notes.txt"])
+        build(self.archive, self.output)
+        before = (self.output / "windows_semantic.csv").read_text(encoding="utf-8")
+        replace = os.replace
+
+        def fail_for_new_folder(source, target):
+            if Path(source).is_dir() and Path(source).name.endswith(".tmp"):
+                raise OSError("rename failed")
+            return replace(source, target)
+
+        with mock.patch.object(output_folder.os, "replace", side_effect=fail_for_new_folder), \
+                self.assertRaisesRegex(OSError, "rename failed"):
+            build(self.archive, self.output, houses=["Home_B"], replace=True)
+        self.assertEqual((self.output / "windows_semantic.csv").read_text(encoding="utf-8"), before)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), ["notes", "sessions", "windows"])
+        # Files the script did not write keep an earlier dataset from being replaced.
+        (self.output / "notes.txt").write_text("keep me", encoding="utf-8")
+        with self.assertRaisesRegex(FileExistsError, "holding only its own files"):
+            build(self.archive, self.output, houses=["Home_B"], replace=True)
+        (self.output / "notes.txt").unlink()
+        neighbour = self.root / ".windows.previous"
+        neighbour.mkdir()
+        (neighbour / "data.txt").write_text("keep me", encoding="utf-8")
+        build(self.archive, self.output, houses=["Home_B"], replace=True)
+        self.assertEqual({row["house"] for row in read_rows(self.output / "windows_semantic.csv")}, {"Home_B"})
+        self.assertEqual((neighbour / "data.txt").read_text(encoding="utf-8"), "keep me")
+        # Generic keys in metadata.json do not make a window dataset.
+        fake = self.root / "fake"
+        fake.mkdir()
+        (fake / "metadata.json").write_text(json.dumps({"files": {"windows_semantic.csv": "x"}}), encoding="utf-8")
+        with self.assertRaisesRegex(FileExistsError, "is not a window dataset"):
+            build(self.archive, fake, replace=True)
+
+    def test_days_generated_after_editing_the_house_are_a_new_generation(self):
+        # Same routine settings and day numbers, but the oven was rated 2300 W instead of 2000 W.
+        devices, sensors = home_a()
+        devices = [{**devices[0], "power": 2300.0, "max_consumption": 2300.0}]
+        self.write(day("a-edited", "Home_A", (devices, sensors), A_DAY, created_at="2026-12-16T12:00:00+00:00"))
+        metadata = build(self.archive, self.output)
+        self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["a-edited", "b1"])
+        self.assertEqual([(item["house"], item["days"]) for item in metadata["ignored_generations"]], [("Home_A", 1)])
+
+    def test_days_generated_with_other_starting_temperatures_are_a_new_generation(self):
+        warmer = day("a-warmer", "Home_A", home_a(), A_DAY, created_at="2026-12-16T12:00:00+00:00")
+        warmer["generator"]["temperature_simulation"] = {"version": 1, "baselines": {"t1": 25.0}}
+        self.write(warmer)
+        metadata = build(self.archive, self.output)
+        self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["a-warmer", "b1"])
+
+    def test_force_does_not_take_a_folder_with_a_dataset_file_name_for_that_file(self):
+        build(self.archive, self.output)
+        (self.output / "features.md").unlink()
+        (self.output / "features.md").mkdir()
+        (self.output / "features.md" / "letter.txt").write_text("keep me", encoding="utf-8")
+        with self.assertRaisesRegex(FileExistsError, "holding only its own files"):
+            build(self.archive, self.output, replace=True)
+        self.assertEqual((self.output / "features.md" / "letter.txt").read_text(encoding="utf-8"), "keep me")
 
 
 if __name__ == "__main__":
