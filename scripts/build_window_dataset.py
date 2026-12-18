@@ -52,7 +52,12 @@ is unknown keep an empty activity. Only sessions generated as independent days
 are used; each session is one day, which is the unit for train/test splits.
 When a house was generated more than once with different settings, only its
 most recent generation is used and the others are listed in metadata.json.
-features.md describes every column and the sensors behind each group.
+Days added later with the same settings (asking for more days) belong to the
+same generation; days generated after the house was edited (objects, sensors,
+rooms) start a new one. An invalid file of the chosen generation stops the
+build rather than leaving its day out. features.md describes every column and
+the sensors behind each group. --force replaces only a dataset written earlier
+by this script that holds nothing else.
 
 Example:
     python scripts/build_window_dataset.py --house "<house A>" --house "<house B>"
@@ -63,9 +68,9 @@ import argparse
 from collections import Counter
 import csv
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -79,7 +84,9 @@ from har import storage  # noqa: E402
 from har.features import ROOMS, _known_categories, _room_at, number  # noqa: E402
 from har.temporal import DAY_SECONDS  # noqa: E402
 from models import is_fixture  # noqa: E402
-from scripts.export_har_dataset import NO_ACTIVITY, _clock_text, _format_number, sensor_reading  # noqa: E402
+from scripts.export_har_dataset import (  # noqa: E402
+    NO_ACTIVITY, _clock_text, _format_number, independent_day_error, sensor_reading)
+from scripts.output_folder import check_destination, is_earlier_output, publish  # noqa: E402
 
 FORMAT_VERSION = 2
 DEFAULT_WINDOW_SECONDS = 60
@@ -386,26 +393,54 @@ def _independent_days(archive: Path, houses=()):
         yield path, data, None
 
 
-def generation_key(session):
-    """House identity and settings shared by the days of one generation: all but the day number and day seed.
+def house_signature(session):
+    """Fingerprint of the house as recorded in a day's first frame: objects, sensors, rooms and PIR coverage.
 
-    Day seeds depend on the house identity, so a house given a new identity starts a new generation.
+    Readings are left out, so every day generated from the same house has the same fingerprint,
+    and days generated after the house was edited (a moved sensor, another rated power) do not.
+    Works on stored files as they are, including the compact frame encoding.
     """
-    days = session["generator"]["independent_days"]
-    return json.dumps({"house_id": session.get("house_id"),
-                       **{key: value for key, value in days.items() if key not in ("day_index", "day_seed")}},
-                      sort_keys=True)
+    frames = session.get("frames")
+    first = frames[0] if isinstance(frames, list) and frames and isinstance(frames[0], dict) else {}
+    if "frame_encoding" in session:
+        first = first.get("set") if isinstance(first.get("set"), dict) else {}
+
+    def without(items, fields):
+        items = items if isinstance(items, list) else []
+        return sorted(({key: value for key, value in item.items() if key not in fields}
+                       for item in items if isinstance(item, dict)), key=lambda item: json.dumps(item, sort_keys=True))
+
+    scene = {"devices": without(first.get("devices"), ("state",)),
+             "sensors": without(first.get("sensors"), ("state", "consumption")),
+             "rooms": without(first.get("rooms"), ()), "pir_context": first.get("pir_context")}
+    return hashlib.sha256(json.dumps(scene, sort_keys=True).encode("utf-8")).hexdigest()
 
 
-def latest_generations(archive: Path, houses=()):
-    """Most recent generation of each house, and a summary of the older ones that are left out."""
+def generation_key(session):
+    """House identity, house configuration and settings shared by the days of one generation.
+
+    All settings but the day number, the day seed and the number of days requested: asking for more
+    days with the same settings reuses the saved days and adds new ones to the same generation.
+    Day seeds depend on the house identity, so a house given a new identity starts a new
+    generation, and so do days sampled at another interval, with other starting temperatures,
+    or after the house was edited. Walls and doors count only through the recorded PIR coverage.
+    """
+    generator = session["generator"]
+    settings = {key: value for key, value in generator["independent_days"].items()
+                if key not in ("day_index", "day_seed", "count")}
+    return json.dumps({"house_id": session.get("house_id"), "house_signature": house_signature(session),
+                       "sample_seconds": generator.get("sample_seconds"),
+                       "temperature_simulation": generator.get("temperature_simulation"), **settings}, sort_keys=True)
+
+
+def choose_generations(sessions):
+    """Most recent generation of each house among independent-day sessions, and a summary of the older ones."""
     found = {}
-    for _path, data, error in _independent_days(archive, houses):
-        if error is None:
-            entry = found.setdefault(str(data.get("house_label")), {}).setdefault(
-                generation_key(data), {"days": 0, "created_at": ""})
-            entry["days"] += 1
-            entry["created_at"] = max(entry["created_at"], str(data.get("created_at", "")))
+    for data in sessions:
+        entry = found.setdefault(str(data.get("house_label")), {}).setdefault(
+            generation_key(data), {"days": 0, "created_at": ""})
+        entry["days"] += 1
+        entry["created_at"] = max(entry["created_at"], str(data.get("created_at", "")))
     chosen, ignored = {}, []
     for house, generations in found.items():
         chosen[house] = max(generations, key=lambda key: generations[key]["created_at"])
@@ -418,10 +453,21 @@ def latest_generations(archive: Path, houses=()):
     return chosen, sorted(ignored, key=lambda item: (item["house"].casefold(), item["created_at"]))
 
 
+def invalid_day_message(path: Path, house: str, error) -> str:
+    return (f"{path.name} belongs to the most recent generation of independent days of {house} but is not a valid "
+            f"session ({error}). Repair it or move it out of the session folder, so that no day is left out.")
+
+
+def latest_generations(archive: Path, houses=()):
+    """Most recent generation of each house in the archive, and a summary of the older ones that are left out."""
+    return choose_generations(data for _path, data, error in _independent_days(archive, houses) if error is None)
+
+
 def read_days(archive: Path, houses=(), generations=None):
     """Yield independent-day sessions of the selected houses, one at a time, and report skipped files.
 
-    With generations ({house: generation key}), other generations are left out.
+    With generations ({house: generation key}), other generations are left out, and an invalid
+    day of a chosen generation stops the build rather than leaving that day out.
     """
     for path, data, error in _independent_days(archive, houses):
         if error is not None:
@@ -429,7 +475,13 @@ def read_days(archive: Path, houses=(), generations=None):
             continue
         try:
             session = storage.validate_session(data)
+            problem = independent_day_error(session)
+            if problem is not None:
+                raise ValueError(f"Independent day not usable: {problem}")
         except (ValueError, TypeError) as error:
+            house = str(data.get("house_label"))
+            if generations is not None and generations.get(house) == generation_key(data):
+                raise ValueError(invalid_day_message(path, house, error)) from None
             yield None, (path, str(error))
             continue
         if generations is None or generations.get(session["house_label"]) == generation_key(session):
@@ -530,12 +582,28 @@ def features_markdown(metadata):
     return "\n".join(lines) + "\n"
 
 
+OUTPUT_FILES = ("windows_semantic.csv", "windows_raw_ids.csv", "features.md")
+
+
+def _is_dataset_metadata(metadata) -> bool:
+    files = metadata.get("files")
+    return (type(metadata.get("format_version")) is int and "built_at" in metadata
+            and isinstance(metadata.get("feature_columns"), list)
+            and isinstance(files, dict) and "windows_semantic.csv" in files)
+
+
+def _check_destination(output: Path, replace: bool) -> None:
+    """A destination must be new or empty; --force replaces only an earlier dataset of this script."""
+    check_destination(output, replace, description="a window dataset",
+                      is_earlier=lambda folder: is_earlier_output(folder, "metadata.json", OUTPUT_FILES,
+                                                                  _is_dataset_metadata))
+
+
 def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WINDOW_SECONDS, replace=False) -> dict:
     """Write both tables to a temporary folder first; keep a previous dataset on failure."""
     if type(window_seconds) is not int or not 10 <= window_seconds <= 3600:
         raise ValueError("Window length must be an integer between 10 and 3600 seconds.")
-    if output.exists() and (not output.is_dir() or (any(output.iterdir()) and not replace)):
-        raise FileExistsError(f"{output} already exists; use --force to replace it.")
+    _check_destination(output, replace)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(dir=output.parent, prefix=f".{output.name}.", suffix=".tmp"))
     try:
@@ -629,14 +697,7 @@ def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WIND
         }
         storage.atomic_json(temporary / "metadata.json", metadata)
         (temporary / "features.md").write_text(features_markdown(metadata), encoding="utf-8")
-        previous = None
-        if output.exists():
-            previous = output.with_name(f".{output.name}.previous")
-            shutil.rmtree(previous, ignore_errors=True)
-            os.replace(output, previous)
-        os.replace(temporary, output)
-        if previous is not None:
-            shutil.rmtree(previous, ignore_errors=True)
+        publish(temporary, output, lambda: _check_destination(output, replace))
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
@@ -652,7 +713,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--archive", help="Folder of recorded sessions (default: har_data/sessions).")
     parser.add_argument("-o", "--output",
                         help="Destination folder (default: saves/har_datasets/windows_<date>_<time>).")
-    parser.add_argument("--force", action="store_true", help="Replace an existing destination folder.")
+    parser.add_argument("--force", action="store_true",
+                        help="Replace an earlier dataset of this script in the destination folder.")
     args = parser.parse_args(argv)
 
     archive = Path(args.archive).expanduser() if args.archive else Path(storage.DATA_DIR) / "sessions"

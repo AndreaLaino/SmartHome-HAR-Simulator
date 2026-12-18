@@ -19,19 +19,24 @@ columns (time of day and synthetic weekday, as sine and cosine). Comparing an
 input with its variant shows how much the time alone contributes; datasets
 built before context columns existed run without the variants.
 
-Days are split per house, like k-fold cross-validation by day: a seeded shuffle
-orders each house's days, and each repetition takes the next block of about 20%
-of them as test days, so with 5 repetitions every day is tested exactly once
+Days are split per house by k-fold cross-validation by day: a seeded shuffle
+orders each house's days and divides them into k folds of nearly equal size,
+the k whose test share 1/k is closest to the requested one (5 folds of 20% by
+default; the report states the effective share). Each repetition tests one
+fold, so k repetitions test every day exactly once, whatever the number of days
 (further repetitions start a new shuffle). Every window of a day stays on the
-same side.
+same side. A and B must be different houses: each needs exactly one house ID,
+and they may not share it or a recorded day.
 Only windows with a known activity are used. The activity, the house and the
 window identity are never model inputs; the time is one only in "_time" inputs. Logistic Regression,
 Random Forest and Gradient Boosting are trained on the same rows.
 
 Metrics are accuracy, balanced accuracy and macro-F1 (mean and standard
-deviation over repetitions), per-activity precision, recall and F1, and
-confusion matrices summed over repetitions. These are results on synthetic
-simulated days, not measurements on real people.
+deviation over repetitions), per-activity precision, recall and F1 (mean over
+the repetitions whose test days contain the activity), and confusion matrices
+summed over repetitions. These are results on synthetic simulated days, not
+measurements on real people. --force replaces only results written earlier by
+this script that hold nothing else.
 
 Example:
     python scripts/run_har_experiments.py --dataset saves/har_datasets/<folder> \\
@@ -42,7 +47,6 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -63,8 +67,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from har import storage  # noqa: E402
+from scripts.output_folder import check_destination, is_earlier_output, publish  # noqa: E402
 
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 MODELS = ("logistic_regression", "random_forest", "gradient_boosting")
 MODEL_NAMES = {"logistic_regression": "Logistic Regression", "random_forest": "Random Forest",
                "gradient_boosting": "Gradient Boosting"}
@@ -115,10 +120,9 @@ def masked_columns(columns, removed):
 
 def load_dataset(folder: Path, houses):
     metadata = storage.read_json(folder / "metadata.json")
-    semantic = pd.read_csv(folder / "windows_semantic.csv", keep_default_na=False, na_values=[""],
-                           dtype={"house": str, "session_id": str, "activity": str})
-    raw = pd.read_csv(folder / "windows_raw_ids.csv", keep_default_na=False, na_values=[""],
-                      dtype={"house": str, "session_id": str, "activity": str})
+    identity = {"house": str, "house_id": str, "session_id": str, "activity": str}
+    semantic = pd.read_csv(folder / "windows_semantic.csv", keep_default_na=False, na_values=[""], dtype=identity)
+    raw = pd.read_csv(folder / "windows_raw_ids.csv", keep_default_na=False, na_values=[""], dtype=identity)
     for name, table in (("windows_semantic.csv", semantic), ("windows_raw_ids.csv", raw)):
         missing = [house for house in houses if house not in set(table["house"])]
         if missing:
@@ -132,20 +136,51 @@ def load_dataset(folder: Path, houses):
     return metadata, semantic, raw
 
 
+def fold_count(test_share, days):
+    """Folds of the day split: the number whose test share 1/k is closest to the requested one.
+
+    At least 2 folds and at most one per day; a tie takes the smaller number of folds.
+    """
+    return min(range(2, max(2, days) + 1), key=lambda folds: (abs(1 / folds - test_share), folds))
+
+
 def split_days(table, houses, seed, test_share, repeat):
-    """Test days of one repetition: consecutive blocks of a seeded shuffle of each house's days."""
+    """Test days of one repetition: one fold of a seeded shuffle of each house's days.
+
+    The shuffled days are divided into k folds whose sizes differ by at most one day, so the
+    first k repetitions test every day exactly once; later repetitions start a new shuffle.
+    """
     splits = {}
     for index, house in enumerate(houses):
         days = sorted(str(day) for day in table.loc[table["house"] == house, "session_id"].unique())
         if len(days) < 2:
             raise ValueError(f"{house} needs at least two recorded days to split training and test days.")
-        count = min(len(days) - 1, max(1, round(test_share * len(days))))
-        folds = max(1, len(days) // count)
+        folds = fold_count(test_share, len(days))
         cycle, fold = divmod(repeat, folds)
         order = list(np.random.RandomState([seed, cycle, index]).permutation(days))
-        test = order[fold * count:(fold + 1) * count]
+        size, larger = divmod(len(order), folds)  # The first `larger` folds have one more day.
+        start = fold * size + min(fold, larger)
+        test = order[start:start + size + (fold < larger)]
         splits[house] = {"train": sorted(set(days) - set(test)), "test": sorted(test)}
     return splits
+
+
+def house_id(semantic, raw, house):
+    """The one house ID of a house's windows, the same in both tables."""
+    found = []
+    for name, table in (("windows_semantic.csv", semantic), ("windows_raw_ids.csv", raw)):
+        if "house_id" not in table.columns:
+            raise ValueError(f"{name} has no house_id column; rebuild the dataset with build_window_dataset.py.")
+        ids = table.loc[table["house"] == house, "house_id"]
+        values = set(ids.dropna().str.strip())
+        if ids.isna().any() or "" in values or len(values) != 1:
+            raise ValueError(f"{house} must have exactly one house ID in {name}; found "
+                             f"{', '.join(sorted(values)) or 'none'}{' and empty cells' if ids.isna().any() else ''}.")
+        found.append(values.pop())
+    if found[0] != found[1]:
+        raise ValueError(f"{house} has house ID {found[0]} in windows_semantic.csv but {found[1]} in "
+                         "windows_raw_ids.csv.")
+    return found[0]
 
 
 def raw_columns_for(raw, house, columns):
@@ -174,14 +209,20 @@ def run(folder: Path, house_a: str, house_b: str, *, repeats=5, seed=0, test_sha
     houses = [house_a, house_b]
     if house_a == house_b:
         raise ValueError("Choose two different houses.")
-    if not 0 < test_share < 1:
-        raise ValueError("The test share must be between 0 and 1.")
+    if not 0 < test_share <= 0.5:
+        raise ValueError("The test share must be above 0 and at most 0.5, so that there are at least two folds.")
     if type(repeats) is not int or repeats < 1:
         raise ValueError("Repetitions must be a positive integer.")
     metadata, semantic, raw = load_dataset(folder, houses)
+    identity = house_id(semantic, raw, house_a)
+    if house_id(semantic, raw, house_b) == identity:
+        raise ValueError(f"{house_a} and {house_b} have the same house ID ({identity}): they are one house under "
+                         "two names, so cross-home results would not compare different houses.")
     if set(semantic.loc[semantic["house"] == house_a, "session_id"]) & set(
             semantic.loc[semantic["house"] == house_b, "session_id"]):
         raise ValueError("The two houses share recorded days; a day must belong to one house.")
+    folds = {house: fold_count(test_share, semantic.loc[semantic["house"] == house, "session_id"].nunique())
+             for house in houses}
     labels = sorted(semantic["activity"].unique())
     semantic_columns = metadata["feature_columns"]
     raw_all = metadata["raw_feature_columns"]
@@ -231,7 +272,12 @@ def run(folder: Path, house_a: str, house_b: str, *, repeats=5, seed=0, test_sha
                     if progress is not None:
                         progress(f"repeat {repeat + 1}/{repeats}: trained {MODEL_NAMES[model_name]} on "
                                  f"{train_house} ({input_name})")
-    return {"labels": labels, "evaluations": evaluations, "splits": splits, "metadata": metadata,
+    # Share of each house's days tested, averaged over the repetitions actually run.
+    effective = {house: round(float(np.mean([len(split["houses"][house]["test"]) / (
+        len(split["houses"][house]["test"]) + len(split["houses"][house]["train"])) for split in splits])), 4)
+        for house in houses}
+    return {"labels": labels, "evaluations": evaluations, "splits": splits, "folds": folds,
+            "effective_test_share": effective, "metadata": metadata,
             "inputs": [item[0] for item in inputs],
             "windows": {house: semantic.loc[semantic["house"] == house, "activity"].value_counts().sort_index()
                         .to_dict() for house in houses}}
@@ -245,8 +291,12 @@ def summarize(evaluations):
         accuracy_mean=("accuracy", "mean"), accuracy_std=("accuracy", "std"),
         balanced_accuracy_mean=("balanced_accuracy", "mean"), balanced_accuracy_std=("balanced_accuracy", "std"),
         macro_f1_mean=("macro_f1", "mean"), macro_f1_std=("macro_f1", "std"),
-        repeats=("repeat", "count"), train_days=("train_days", "first"), test_days=("test_days", "first"),
+        repeats=("repeat", "count"), train_days=("train_days", "mean"), test_days=("test_days", "mean"),
         test_windows_per_repeat=("test_windows", "mean"), features=("features", "first")).reset_index()
+    for column in ("train_days", "test_days"):
+        # Folds may differ by one day, which gives a fractional mean; whole numbers stay integers.
+        if (summary[column] % 1 == 0).all():
+            summary[column] = summary[column].astype(int)
     return summary.fillna({"accuracy_std": 0.0, "balanced_accuracy_std": 0.0, "macro_f1_std": 0.0})
 
 
@@ -259,10 +309,13 @@ def per_activity(evaluations, labels):
     for key, items in group.items():
         for label in labels:
             values = [item["per_activity"][label] for item in items]
+            # A repetition whose test days lack the activity has no score for it, not a score of 0.
+            present = [value for value in values if value["support"] > 0]
             rows.append({**dict(zip(("experiment", "train_house", "test_house", "input", "model"), key)),
                          "activity": label,
-                         **{metric: float(np.mean([value[metric] for value in values]))
+                         **{metric: float(np.mean([value[metric] for value in present])) if present else np.nan
                             for metric in ("precision", "recall", "f1")},
+                         "repeats_with_activity": len(present),
                          "support_total": int(sum(value["support"] for value in values))})
     return pd.DataFrame(rows)
 
@@ -288,14 +341,23 @@ def _percent(mean, std):
 
 def markdown_report(result, summary, confusion, *, dataset, house_a, house_b, repeats, test_share):
     labels = result["labels"]
+    folds, effective = result["folds"], result["effective_test_share"]
+    fold_counts = sorted(set(folds.values()))
+    fold_text = (f"{fold_counts[0]} folds" if len(fold_counts) == 1
+                 else " and ".join(f"{count} folds for {house}" for house, count in folds.items()))
+    shares = sorted(set(effective.values()))
+    share_text = (f"{shares[0]:.1%}" if len(shares) == 1
+                  else " and ".join(f"{share:.1%} for {house}" for house, share in effective.items()))
     lines = [
         "# HAR experiments: within-home and cross-home",
         "",
         f"Dataset: `{dataset}`. Houses: A = {house_a}, B = {house_b}. "
-        f"{repeats} repetitions, like cross-validation by day: in each, a different block of {test_share:.0%} of "
-        "each house's days is the test set, and all windows of a day stay on one side. Cross-home tests use the "
-        "other house's test days of the same repetition. Values are mean ± standard deviation over repetitions, "
-        "in percent.",
+        f"Cross-validation by day: a seeded shuffle divides each house's days into {fold_text} of nearly equal "
+        f"size, the number of folds closest to the requested test share of {test_share:.0%}. Each of the "
+        f"{repeats} repetitions tests one fold, so as many repetitions as folds test every day once; the "
+        f"repetitions run tested on average {share_text} of the days (effective test share). All windows "
+        "of a day stay on one side. Cross-home tests use the other house's test days of the same repetition. "
+        "Values are mean ± standard deviation over repetitions, in percent.",
         "Inputs never include the activity, the house or the window identity. Inputs ending in `_time` add the "
         "time of day and the synthetic weekday (sine and cosine); the others have no time. With a routine at "
         "about the same hours every day, time alone can identify activities, so compare each input with its "
@@ -333,10 +395,23 @@ def markdown_report(result, summary, confusion, *, dataset, house_a, house_b, re
     return "\n".join(lines)
 
 
+OUTPUT_FILES = ("summary.csv", "per_activity.csv", "confusion_matrices.csv", "report.md")
+
+
+def _is_results(results) -> bool:
+    return (type(results.get("format_version")) is int and "run_at" in results
+            and isinstance(results.get("evaluations"), list) and isinstance(results.get("splits"), list))
+
+
+def _check_destination(output: Path, replace: bool) -> None:
+    """A destination must be new or empty; --force replaces only earlier results of this script."""
+    check_destination(output, replace, description="a folder of experiment results",
+                      is_earlier=lambda folder: is_earlier_output(folder, "results.json", OUTPUT_FILES, _is_results))
+
+
 def write_outputs(result, output: Path, *, dataset, house_a, house_b, repeats, seed, test_share, models,
                   replace=False):
-    if output.exists() and (not output.is_dir() or (any(output.iterdir()) and not replace)):
-        raise FileExistsError(f"{output} already exists; use --force to replace it.")
+    _check_destination(output, replace)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = Path(tempfile.mkdtemp(dir=output.parent, prefix=f".{output.name}.", suffix=".tmp"))
     try:
@@ -361,21 +436,18 @@ def write_outputs(result, output: Path, *, dataset, house_a, house_b, repeats, s
             "context_columns": result["metadata"].get("context_columns") or [],
             "scikit_learn": sklearn.__version__, "labels": labels, "windows": result["windows"],
             "house_sensors": {house: result["metadata"]["houses"].get(house) for house in (house_a, house_b)},
-            "checks": ["Training rows come only from the training house's training days.",
+            "checks": ["Houses A and B have different house IDs and no recorded day in common.",
+                       "Training rows come only from the training house's training days.",
                        "Within-home test days never appear in training.",
                        "Cross-home tests use the other house's test days and never train on that house.",
+                       "As many repetitions as folds test every day of each house once.",
                        "Activity, house and window identity are not model inputs.",
                        "Time of day and weekday are inputs only in the _time variants."],
+            "folds": result["folds"],
+            "effective_test_share": result["effective_test_share"],
             "splits": result["splits"], "evaluations": result["evaluations"],
         })
-        previous = None
-        if output.exists():
-            previous = output.with_name(f".{output.name}.previous")
-            shutil.rmtree(previous, ignore_errors=True)
-            os.replace(output, previous)
-        os.replace(temporary, output)
-        if previous is not None:
-            shutil.rmtree(previous, ignore_errors=True)
+        publish(temporary, output, lambda: _check_destination(output, replace))
     except BaseException:
         shutil.rmtree(temporary, ignore_errors=True)
         raise
@@ -389,12 +461,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--house-b", required=True, help="Name of house B.")
     parser.add_argument("--repeats", type=int, default=5, help="Repetitions with different day splits (default: 5).")
     parser.add_argument("--seed", type=int, default=0, help="Seed of the day shuffle (default: 0).")
-    parser.add_argument("--test-share", type=float, default=0.2, help="Share of each house's days used for testing.")
+    parser.add_argument("--test-share", type=float, default=0.2,
+                        help="Requested share of each house's days in one test fold, at most 0.5; the days are "
+                             "divided into the number of folds closest to it (default: 0.2, five folds).")
     parser.add_argument("--model", action="append", choices=MODELS,
                         help="Model to run; repeat for several (default: all three).")
     parser.add_argument("-o", "--output",
                         help="Destination folder (default: saves/har_experiments/<dataset>_<date>_<time>).")
-    parser.add_argument("--force", action="store_true", help="Replace an existing destination folder.")
+    parser.add_argument("--force", action="store_true",
+                        help="Replace earlier results of this script in the destination folder.")
     args = parser.parse_args(argv)
 
     dataset = Path(args.dataset).expanduser()
@@ -404,6 +479,7 @@ def main(argv: list[str] | None = None) -> int:
     output = (Path(args.output).expanduser() if args.output else PROJECT_ROOT / "saves" / "har_experiments"
               / f"{dataset.name}_{datetime.now():%Y%m%d_%H%M%S}")
     try:
+        _check_destination(output, args.force)  # Before the experiments, which take minutes.
         result = run(dataset, args.house_a, args.house_b, repeats=args.repeats, seed=args.seed,
                      test_share=args.test_share, models=models,
                      progress=lambda text: print(text, file=sys.stderr))

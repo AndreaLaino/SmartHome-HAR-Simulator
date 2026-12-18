@@ -508,11 +508,21 @@ Shared categories, sessions,
 models and reports live under `har_data/`; scenario CSVs preserve house identity,
 custom categories and the selected model ID. Copy both when moving the project.
 
-`python scripts/export_har_dataset.py --house "<house name>"` exports a house's
-recorded sessions as semantic sensor-event tables in
-`saves/har_datasets/<house>_<date>_<time>/` (`-o` chooses the folder, `--force`
-replaces it, `--session` and `--partition` narrow the selection, `--archive`
-reads another session folder). `events.csv` has one row each time a sensor's
+`python scripts/export_har_dataset.py --house "<house name>"` exports the days
+a house saved with **Generate independent days (no training)** as semantic
+sensor-event tables in `saves/har_datasets/<house>_<date>_<time>/`. By default
+it takes only the most recent generation of each house, the same days the
+window dataset below uses, and numbers them in a `generation_day` column;
+`--all-sessions` exports every recorded session instead (Manual recordings,
+older generations, source batches) and `--session` the chosen ones; a sensor
+described differently in different exported sessions (the house was edited
+between them) is reported, since `sensors.csv` keeps its first description.
+Both scripts stop when a day of the chosen generation is not a valid session
+(for example without frames or day number) or is repeated, rather than leaving
+it out (`-o` chooses the folder, `--force`
+replaces an earlier export there that holds only the export's own files, never
+another folder; `--partition` narrows the selection, `--archive` reads another
+session folder). `events.csv` has one row each time a sensor's
 reading changes: original sensor ID, sensor category, measurement and unit,
 room type, the device or fixture it observes with its type and category, rated
 power, and the value. A power reading becomes an event only when the device
@@ -526,7 +536,8 @@ sensor once, and `metadata.json` records sessions, generator seeds and column
 meanings. Sessions have no calendar date, so times are a day number plus
 HH:MM:SS. Each supplementary experiment of the routine generator restarts the
 scene and is numbered as a separate `episode`, after the recorded routine
-(episode 0).
+(episode 0); its `episode_kind` says how the generator made it and is not a
+recognizer input, since an idle experiment reveals that there is no activity.
 
 `python scripts/build_window_dataset.py --house "<house A>" --house "<house B>"`
 turns days saved with **Generate independent days (no training)** into
@@ -555,7 +566,11 @@ and labels are not features. Context columns follow them: time of day and a
 synthetic weekday (day 1 = Monday, since days have no date), each as sine and
 cosine. When a house was generated more than once with different settings,
 only its most recent generation is used and the older ones are listed in
-`metadata.json`.
+`metadata.json`; days added later with the same settings, by asking for more
+days, join the same generation, while days generated after editing the house
+(objects, sensors, rooms or starting temperatures) start a new one. Walls and
+doors are not recorded with the days, so they count only through the PIR
+coverage they produce.
 `windows_raw_ids.csv` describes the same windows by original sensor ID with raw
 values, for comparing ID-based and semantic inputs; sensors of other houses are
 left empty. The `activity` column is the majority label of the window's
@@ -567,11 +582,19 @@ each house feed each group.
 
 `python scripts/run_har_experiments.py --dataset saves/har_datasets/<folder>
 --house-a "<house A>" --house-b "<house B>"` runs the HAR experiments on such a
-dataset and writes them to `saves/har_experiments/<dataset>_<date>_<time>/`.
-Only windows with a known activity are used. Days are split per house as in
-cross-validation by day: by default 5 repetitions (`--repeats`), each testing a
-different 20% of the days (`--test-share`) after a seeded shuffle (`--seed`), so
-every day is tested once and a day's windows never span training and test.
+dataset and writes them to `saves/har_experiments/<dataset>_<date>_<time>/`
+(`--force` replaces only earlier results there).
+Only windows with a known activity are used. Days are split per house by k-fold
+cross-validation by day: a seeded shuffle (`--seed`) divides each house's days
+into folds of nearly equal size, as many as give the test share closest to
+`--test-share` (5 folds of 20% by default; `report.md` and `results.json` state
+the effective share, the mean share of days tested by the repetitions run), and
+each repetition (`--repeats`, default 5) tests one
+fold, so as many repetitions as folds test every day once whatever the number
+of days, and a day's windows never span training and test. A and B must be
+different houses: each needs exactly one house ID, the same in both tables, and
+the script stops if they share it (one house saved under two names) or a
+recorded day.
 Logistic Regression, Random Forest and Gradient Boosting (`--model` to choose)
 are trained on A's or B's training days and tested on the test days of the same
 house (E1 within-home) and, without retraining, of the other house (E2
@@ -581,7 +604,9 @@ without smart meters (`Sensor_Power`) or without presence sensors
 a `_time` variant with the time-of-day and weekday context columns added, to
 show how much the time alone contributes. `summary.csv` has
 accuracy, balanced accuracy and macro-F1 (mean and standard deviation over
-repetitions), `per_activity.csv` precision, recall and F1, `confusion_matrices.csv`
+repetitions), `per_activity.csv` precision, recall and F1 averaged over the
+repetitions whose test days contain the activity (`repeats_with_activity`),
+`confusion_matrices.csv`
 the matrices summed over repetitions, `report.md` readable tables, and
 `results.json` the splits, seeds and every evaluation. These are results on
 simulated days, not measurements on real people.
