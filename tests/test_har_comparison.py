@@ -5,6 +5,7 @@ from datetime import timedelta
 import json
 from pathlib import Path
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -72,6 +73,96 @@ class HARComparisonTests(unittest.TestCase):
             for key in ("classifiers", "feature_names", "labels", "source_training_sessions",
                         "source_validation_sessions", "source_test_sessions", "source_validation_metrics", "source_test_metrics"):
                 self.assertEqual(shared["models"][algorithm][key], uncached[key], (algorithm, key))
+
+    def test_parallel_fitting_matches_sequential_fitting_and_records_forest_threads(self):
+        results = {}
+        for workers in (1, 3):
+            with patch("har.learning._training_workers", return_value=workers):
+                results[workers] = train_comparison(self.sessions, "source", window_seconds=30)
+        for algorithm in ALGORITHM_NAMES:
+            sequential, parallel = (results[workers]["models"][algorithm] for workers in (1, 3))
+            self.assertEqual(list(parallel["classifiers"]), list(sequential["classifiers"]), algorithm)
+            for key in ("classifiers", "labels", "feature_names", "source_training_sessions",
+                        "source_session_fingerprints", "source_validation_metrics", "source_test_metrics"):
+                self.assertEqual(parallel[key], sequential[key], (algorithm, key))
+        self.assertEqual(results[1]["models"]["random_forest"]["hyperparameters"]["n_jobs"], 1)
+        self.assertEqual(results[3]["models"]["random_forest"]["hyperparameters"]["n_jobs"], 3)
+        self.assertEqual(results[3]["models"]["random_forest"]["classifiers"],
+                         self.model["models"]["random_forest"]["classifiers"])
+
+    def test_comparison_validates_each_source_once_and_leaves_inputs_unchanged(self):
+        before = copy.deepcopy(self.sessions)
+        with patch("har.learning.validate_session", wraps=storage.validate_session) as validate:
+            train_comparison(self.sessions, "source", window_seconds=30)
+        self.assertEqual(validate.call_count, len(self.sessions) - 1)
+        self.assertEqual(self.sessions, before)
+
+    def test_training_encodings_are_reused_by_evaluation_of_the_same_sessions(self):
+        from har.features import encode_session
+
+        cache = {}
+        model = train_comparison(self.sessions, "source", window_seconds=30, _encoding_cache=cache)
+        with patch("har.learning.encode_session", wraps=encode_session) as encode:
+            evaluate_model(model, self.sessions, _encoding_cache=cache)
+        # Only the target session is new; every source encoding is reused.
+        self.assertEqual([call.args[0]["session_id"] for call in encode.call_args_list],
+                         [self.sessions[-1]["session_id"]])
+
+    def test_parallel_fitting_keeps_label_order_and_monotonic_progress_when_fits_finish_out_of_order(self):
+        from har.learning import _fit_concurrently
+
+        labels, finished, reported = ["a", "b", "c", "d"], [], []
+        released = {label: threading.Event() for label in labels}
+        released["d"].set()
+
+        def fit(column, label, stop):
+            self.assertTrue(released[label].wait(5))
+            finished.append(label)
+            if column:
+                released[labels[column - 1]].set()
+            return column
+
+        with patch("har.learning._training_workers", return_value=4):
+            result = _fit_concurrently(labels, fit, reported.append)
+        self.assertEqual(finished, ["d", "c", "b", "a"])
+        self.assertEqual(list(result.items()), [("a", 0), ("b", 1), ("c", 2), ("d", 3)])
+        self.assertEqual(reported, sorted(reported))
+        self.assertEqual(reported[-1], 4)
+
+    def test_cancelled_parallel_fitting_stops_running_fits_and_drops_queued_ones(self):
+        from har.learning import _fit_concurrently
+
+        started, stopped = [], []
+        running = threading.Barrier(2, timeout=5)
+
+        def fit(column, label, stop):
+            started.append(label)
+            running.wait()
+            if not stop.wait(5):
+                raise AssertionError("A running fit ignored cancellation.")
+            stopped.append(label)
+
+        def advance(done):
+            if len(started) == 2:
+                raise RuntimeError("Model preparation cancelled.")
+
+        with patch("har.learning._training_workers", return_value=2), \
+                self.assertRaisesRegex(RuntimeError, "cancelled"):
+            _fit_concurrently(["a", "b", "c", "d"], fit, advance)
+        self.assertEqual(sorted(started), ["a", "b"])
+        self.assertEqual(sorted(stopped), ["a", "b"])
+
+    def test_cancellation_during_boosting_propagates_and_leaves_no_training_threads(self):
+        def training_threads():
+            return [thread for thread in threading.enumerate() if thread.name.startswith("har-training")]
+
+        def progress(done, total):
+            if training_threads():
+                raise RuntimeError("Model preparation cancelled.")
+
+        with self.assertRaisesRegex(RuntimeError, "cancelled"):
+            train_comparison(self.sessions, "source", window_seconds=30, progress=progress)
+        self.assertEqual(training_threads(), [])
 
     def test_evaluation_cache_detects_changed_target_readings_and_truth_with_the_same_identifier(self):
         from har.features import encode_session

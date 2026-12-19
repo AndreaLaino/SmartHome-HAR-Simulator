@@ -11,7 +11,10 @@ import copy
 import hashlib
 import json
 import math
+import os
 import random
+import threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -368,23 +371,28 @@ def _forest_probabilities(trees, vector, output_count):
     return probabilities
 
 
-def _encoded_session(session, catalogue, window_seconds, schema_version, cache):
+def _encoded_session(session, catalogue, window_seconds, schema_version, cache, fingerprint=None):
     if cache is None:
         return encode_session(session, catalogue, window_seconds, schema_version=schema_version)
     # Include truth and reset metadata too: changed labels/experiments cannot
     # reuse stale rows, even if a caller supplies the same session identifier.
-    key = _fingerprint([session, catalogue, float(window_seconds), schema_version])
+    # A precomputed fingerprint is passed only for training's private copies,
+    # which are never modified after it is computed.
+    if fingerprint is None:
+        fingerprint = _fingerprint(session)
+    key = _fingerprint([fingerprint, catalogue, float(window_seconds), schema_version])
     if key not in cache:
         cache[key] = encode_session(session, catalogue, window_seconds, schema_version=schema_version)
     return cache[key]
 
 
-def _score(model, sessions, *, _encoding_cache=None):
+def _score(model, sessions, *, _encoding_cache=None, _fingerprints=None):
     records = []
     for session in sessions:
         _check_dictionary(session, model["catalogue"])
         names, rows = _encoded_session(session, model["catalogue"], model["window_seconds"],
-                                       model.get("feature_schema_version", 1), _encoding_cache)
+                                       model.get("feature_schema_version", 1), _encoding_cache,
+                                       None if _fingerprints is None else _fingerprints.get(id(session)))
         if names != model["feature_names"]:
             raise ValueError("Session feature schema differs from the trained model.")
         for vector, labels in rows:
@@ -462,12 +470,13 @@ def _cycle_meter_types(sessions, labels, catalogue):
     return {label: sorted(types) for label, types in cycle_types.items() if label not in other_actions}
 
 
-def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algorithm="random_forest",
-                 feature_schema_version=None, progress=None, on_diagnostics=None, _encoding_cache=None):
-    """Fit on source sessions; target observations and labels are never inspected."""
-    safe_identifier(source_house_id)
-    if algorithm not in ALGORITHM_NAMES:
-        raise ValueError("Unsupported HAR training algorithm.")
+def _training_workers():
+    """Threads for one fitting stage; fitted trees do not depend on this count."""
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def _prepare_source(sessions, source_house_id):
+    """Validate private copies of independent source sessions once per training run."""
     source = [copy.deepcopy(session) for session in sessions
               if session.get("house_id") == source_house_id and session.get("partition") == "source"]
     if len(source) < 3:
@@ -484,6 +493,47 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
         if trace in traces:
             raise ValueError("Copied observation traces are not independent source sessions.")
         traces.add(trace)
+    # Training only reads these copies, so their fingerprints stay valid for
+    # the model record and the encoding cache of every algorithm.
+    return {"sessions": source, "identities": identities, "traces": traces,
+            "fingerprints": {id(session): _fingerprint(session) for session in source}}
+
+
+def _fit_concurrently(labels, fit, advance):
+    """Fit independent per-activity classifiers in threads, keeping label order.
+
+    ``fit(column, label, stop)`` must end early once ``stop`` is set. A
+    cancellation raised by ``advance`` stops running fits and drops queued ones.
+    """
+    stop, results = threading.Event(), {}
+    executor = ThreadPoolExecutor(max_workers=min(_training_workers(), len(labels)),
+                                  thread_name_prefix="har-training")
+    try:
+        pending = {executor.submit(fit, column, label, stop): label for column, label in enumerate(labels)}
+        while pending:
+            done, _ = wait(pending, timeout=.1, return_when=FIRST_COMPLETED)
+            for future in done:
+                results[pending.pop(future)] = future.result()
+            # Report while waiting too, so a cancelled preparation raises promptly.
+            advance(len(results))
+    except BaseException:
+        stop.set()
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+    return {label: results[label] for label in labels}
+
+
+def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algorithm="random_forest",
+                 feature_schema_version=None, progress=None, on_diagnostics=None, _encoding_cache=None,
+                 _prepared=None):
+    """Fit on source sessions; target observations and labels are never inspected."""
+    safe_identifier(source_house_id)
+    if algorithm not in ALGORITHM_NAMES:
+        raise ValueError("Unsupported HAR training algorithm.")
+    prepared = _prepare_source(sessions, source_house_id) if _prepared is None else _prepared
+    source, identities, traces = list(prepared["sessions"]), prepared["identities"], prepared["traces"]
+    fingerprints = prepared["fingerprints"]
     source.sort(key=lambda session: session["session_id"])
     random.Random(seed).shuffle(source)
     held_out = max(1, len(source) // 5)
@@ -536,7 +586,8 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     rows = []
     for index, session in enumerate(training, 1):
         _check_dictionary(session, catalogue)
-        _, encoded = _encoded_session(session, catalogue, window_seconds, feature_schema_version, _encoding_cache)
+        _, encoded = _encoded_session(session, catalogue, window_seconds, feature_schema_version, _encoding_cache,
+                                      fingerprints[id(session)])
         rows.extend(encoded)
         advance(index)
     context_columns = [index for index, name in enumerate(names)
@@ -572,14 +623,17 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
             if clock is not None:
                 x[index, -4:] = clock_features({"clock_seconds": clock})
                 augmented_clocks += 1
-    classifiers = {}
     contextual_labels = {label for plan in plans for label in habit_context_labels(plan)}
+    # A forest's per-tree seeds are drawn before its threads start, so n_jobs
+    # changes speed only; it is recorded as the value actually used.
     parameters = ({"n_estimators": 128, "max_depth": 12, "min_samples_leaf": 2,
-                   "max_features": 1.0, "class_weight": "balanced_subsample", "random_state": seed, "n_jobs": 1}
+                   "max_features": 1.0, "class_weight": "balanced_subsample", "random_state": seed,
+                   "n_jobs": _training_workers()}
                   if algorithm == "random_forest" else
                   {"n_estimators": 128, "learning_rate": .1, "max_depth": 3,
                    "min_samples_leaf": 2, "loss": "log_loss", "random_state": seed})
-    for column, label in enumerate(labels):
+
+    def fit_classifier(column, label, stop=None):
         selected = None
         if label in requirements:
             channels = {name for pair in requirement_channels(requirements[label]) for name in pair}
@@ -597,12 +651,22 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
         # Let each binary tree compare every observed input at each split.
         if algorithm == "random_forest":
             forest = RandomForestClassifier(**parameters).fit(inputs, y[:, column])
-            classifiers[label] = {"trees": _export_forest(forest, 1, selected), "threshold": .5, "minimum_certainty": .55}
-        else:
-            weights = compute_sample_weight("balanced", y[:, column])
-            estimator = GradientBoostingClassifier(**parameters).fit(inputs, y[:, column], sample_weight=weights)
-            classifiers[label] = _export_boosting(estimator, selected)
-        advance(len(training) + column + 1)
+            return {"trees": _export_forest(forest, 1, selected), "threshold": .5, "minimum_certainty": .55}
+        weights = compute_sample_weight("balanced", y[:, column])
+        estimator = GradientBoostingClassifier(**parameters).fit(
+            inputs, y[:, column], sample_weight=weights,
+            monitor=None if stop is None else (lambda *_: stop.is_set()))
+        return _export_boosting(estimator, selected)
+
+    if algorithm == "random_forest":
+        # Each forest already spreads its trees over threads.
+        classifiers = {}
+        for column, label in enumerate(labels):
+            classifiers[label] = fit_classifier(column, label)
+            advance(len(training) + column + 1)
+    else:
+        # Boosting stages are sequential, so independent activities run in parallel.
+        classifiers = _fit_concurrently(labels, fit_classifier, lambda done: advance(len(training) + done))
     model = {"schema_version": 2,
              "kind": "independent_category_random_forest" if algorithm == "random_forest" else "independent_gradient_boosting",
              "algorithm": algorithm, "hyperparameters": parameters, "sklearn_version": sklearn.__version__,
@@ -617,7 +681,7 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
              "source_training_sessions": [session["session_id"] for session in training],
              "source_validation_sessions": [session["session_id"] for session in validation],
              "source_test_sessions": [session["session_id"] for session in testing],
-             "source_session_fingerprints": {session["session_id"]: _fingerprint(session) for session in source},
+             "source_session_fingerprints": {session["session_id"]: fingerprints[id(session)] for session in source},
              "source_simulation_ids": sorted(identities),
              "source_observation_fingerprints": sorted(traces),
              "training_provenance": sorted({session.get("provenance", "human-labelled") for session in training}),
@@ -643,9 +707,11 @@ def train_source(sessions, source_house_id, *, window_seconds=600, seed=42, algo
     if requirements:
         model["presence_requirements"] = requirements
     validate_model(model)
-    model["source_validation_metrics"] = _score(model, validation, _encoding_cache=_encoding_cache)
+    model["source_validation_metrics"] = _score(model, validation, _encoding_cache=_encoding_cache,
+                                                _fingerprints=fingerprints)
     advance(total_steps - 1)
-    model["source_test_metrics"] = _score(model, testing, _encoding_cache=_encoding_cache)
+    model["source_test_metrics"] = _score(model, testing, _encoding_cache=_encoding_cache,
+                                          _fingerprints=fingerprints)
     advance(total_steps)
     return model
 
@@ -655,13 +721,16 @@ def train_comparison(sessions, source_house_id, *, window_seconds=600, seed=42, 
     """Fit a reproducible pair with the same source-only split and inputs."""
     models = {}
     encoding_cache = {} if _encoding_cache is None else _encoding_cache
+    safe_identifier(source_house_id)
+    # Both algorithms read the same private, validated source copies.
+    prepared = _prepare_source(sessions, source_house_id)
     for index, algorithm in enumerate(ALGORITHM_NAMES):
         update = (lambda done, total, index=index: progress(index + done / total, len(ALGORITHM_NAMES))) \
                  if progress is not None else None
         models[algorithm] = train_source(sessions, source_house_id, window_seconds=window_seconds,
                                          seed=seed, algorithm=algorithm, progress=update,
                                          on_diagnostics=on_diagnostics if index == 0 else None,
-                                         _encoding_cache=encoding_cache)
+                                         _encoding_cache=encoding_cache, _prepared=prepared)
     primary = models["random_forest"]
     model = {field: copy.deepcopy(primary[field]) for field in _SHARED_FIELDS}
     model.update(schema_version=3, kind=COMPARISON_KIND, model_id=uuid4().hex,
