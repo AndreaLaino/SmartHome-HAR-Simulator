@@ -591,8 +591,15 @@ have been missed; a missing meter reading makes "not run yet" unknown. So the
 first loading of a generated day, before any observed closing, is unknown
 (`observed` 0), while an unloading after a cycle is known and 1. It is
 named under `Sensor_Power`, so the experiments without meters drop it too. The
-raw-ID table has the same signal per meter. The in-app learned HAR model does
-not use it yet. Days recorded before a later built-in category such as
+raw-ID table has the same signal per meter. Likewise, an object with a linked
+contact (the Front Door) has `door_open_after_presence_*` columns under
+`Sensor_Presence`: its door is open after someone was detected in the house by
+a presence or weight sensor while the door was closed, since its last closing.
+Leaving reads 1 (the person was inside), entering reads 0 (the house stayed
+empty). The memory freezes while the door is open, so a sensor that sees the
+person at the threshold does not count; missing door or presence readings make
+it unknown, and the experiments without presence sensors drop it. The raw-ID
+table has it per contact. The in-app learned HAR model uses neither signal yet. Days recorded before a later built-in category such as
 `Device_Entrance` existed get it in memory only, so older and newer days share
 the same columns. A routine renamed or with edited assumptions keeps its reused
 days in the same generation. A

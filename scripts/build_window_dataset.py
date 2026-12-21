@@ -33,6 +33,15 @@ and appears only in the room view.
   unknown at the start of the day and after a missing door reading (a closing
   may have been missed); a missing meter reading also makes "no run yet"
   unknown. It is named under Sensor_Power, so removing meters also removes it.
+- Object view only, for objects with a linked contact (the Front Door, an
+  appliance door): whether a door is open after someone was detected in the
+  house (any presence or weight sensor) while it was closed, since its last
+  closing. It tells leaving (detected inside before opening) from entering (the
+  house stayed empty after the last closing). The memory freezes while the door
+  is open, so a sensor near the door that sees the person at the threshold does
+  not count. It is unknown at the start of the day, after a missing door
+  reading, and when "nobody seen yet" meets samples without presence readings.
+  It is named under Sensor_Presence, so removing presence sensors also removes it.
 - For the whole house: the share of the window in which no presence sensor
   detects anyone. It comes from the sensors, not from the routine, so it is
   also 1 when the person is in a room without presence sensors.
@@ -111,6 +120,12 @@ DEVICE_KEYS = ("available", "observed", "on_fraction", "onsets", "power_norm_mea
 # Object view only: memory of a device's run since its linked contact last closed.
 CYCLE_MEMORY_KEYS = ("door_open_after_cycle_available", "door_open_after_cycle_observed", "door_open_after_cycle_fraction")
 RAW_CYCLE_MEMORY_KEYS = ("door_open_after_cycle_observed", "door_open_after_cycle_fraction")
+# Object view only: memory of presence in the house since an object's linked contact last closed.
+PRESENCE_MEMORY_KEYS = ("door_open_after_presence_available", "door_open_after_presence_observed",
+                        "door_open_after_presence_fraction")
+RAW_PRESENCE_MEMORY_KEYS = ("door_open_after_presence_observed", "door_open_after_presence_fraction")
+# Measurements that show someone in the house.
+OCCUPANCY_MEASUREMENTS = {"presence", "weight"}
 STATE_KEYS = ("available", "observed", "active_fraction", "onsets")
 LEVEL_KEYS = ("available", "observed", "mean_norm", "delta_norm")
 RAW_KEYS = ("observed", "mean", "max", "active_fraction", "onsets")
@@ -154,6 +169,21 @@ COLUMN_NOTES = {
                                                              "door was last closed: 1 while unloading after a cycle, "
                                                              "0 while loading. Derived from the meter and the "
                                                              "contact only.",
+    "<group>__Sensor_Presence__door_open_after_presence_available": "Object view only: 1 when an object of this "
+                                                                    "category has a linked contact (its door) and "
+                                                                    "the house has presence or weight sensors.",
+    "<group>__Sensor_Presence__door_open_after_presence_observed": "Share of samples in which the signal is known: "
+                                                                   "one such object has its door open after a "
+                                                                   "presence, or every such object has a door "
+                                                                   "reading and, if its door is open, a known memory "
+                                                                   "of whether someone was detected in the house "
+                                                                   "while it was closed since its last closing.",
+    "<group>__Sensor_Presence__door_open_after_presence_fraction": "Share of the window's samples in which such an "
+                                                                   "object has its door open after someone was "
+                                                                   "detected in the house (presence or weight "
+                                                                   "sensors) while it was closed: 1 when leaving, 0 "
+                                                                   "when entering an empty house. Derived from the "
+                                                                   "contact and the presence/weight sensors only.",
     "<group>__<Sensor category>__available": "1 when the house has a sensor of this category linked to an object "
                                              "of this category (object view) or in this room type (room view).",
     "<group>__<Sensor category>__observed": "Share of samples with a reading from those sensors.",
@@ -176,6 +206,8 @@ COLUMN_NOTES = {
     "<sensor_id>__<key>": "windows_raw_ids.csv only: raw readings of one original sensor (watts for meters).",
     "<meter_id>__door_open_after_cycle_<key>": "windows_raw_ids.csv only: the same door-open-after-cycle signal "
                                                "for a meter whose device has a linked contact.",
+    "<contact_id>__door_open_after_presence_<key>": "windows_raw_ids.csv only: the same door-open-after-presence "
+                                                    "signal for a contact linked to an object.",
 }
 
 
@@ -206,6 +238,8 @@ def feature_columns(catalogue):
             columns.extend(f"{group}__{category}__{key}" for key in _group_keys(category, catalogue))
             if category == POWER_CATEGORY and group in devices and contacts:
                 columns.extend(f"{group}__{category}__{key}" for key in CYCLE_MEMORY_KEYS)
+            if category == PRESENCE_CATEGORY and group in devices and contacts:
+                columns.extend(f"{group}__{category}__{key}" for key in PRESENCE_MEMORY_KEYS)
     if PRESENCE_CATEGORY in catalogue["sensor_categories"]:
         columns.extend(HOUSE_PRESENCE_COLUMNS)
     return columns
@@ -220,11 +254,13 @@ def house_layout(frame, catalogue):
 
     power_groups hold (meter, rated power) pairs; state_groups hold the other sensors.
     door_cycles holds, for each device with both a meter and a linked contact, its
-    contacts, meters and categories (the door-open-after-cycle signal).
+    contacts, meters and categories (the door-open-after-cycle signal). door_presence
+    holds, for each object with a linked contact, its contacts and categories, and
+    occupancy_sensors the presence and weight sensors (the door-open-after-presence signal).
     """
     devices = {device["name"]: device for device in frame.get("devices", [])}
     power_groups, state_groups, raw, unused, presence = {}, {}, {}, [], []
-    meters_by_device, contacts_by_device = {}, {}
+    meters_by_device, contacts_by_device, contacts_by_object, occupancy = {}, {}, {}, []
     for sensor in frame.get("sensors", []):
         categories = _known_categories(sensor, "sensor", catalogue)
         device = devices.get(sensor.get("associated_device"))
@@ -242,9 +278,13 @@ def house_layout(frame, catalogue):
                 power_groups.setdefault((group, POWER_CATEGORY), []).append((sensor, rated))
             continue
         raw[sensor["name"]] = (sensor, None)
-        if device is not None and not is_fixture(device) and any(
-                catalogue["sensor_categories"][category]["measurement"] == "contact" for category in categories):
-            contacts_by_device.setdefault(device["name"], []).append(sensor)
+        measurements = {catalogue["sensor_categories"][category]["measurement"] for category in categories}
+        if device is not None and "contact" in measurements:
+            contacts_by_object.setdefault(device["name"], []).append(sensor)
+            if not is_fixture(device):
+                contacts_by_device.setdefault(device["name"], []).append(sensor)
+        if measurements & OCCUPANCY_MEASUREMENTS:
+            occupancy.append(sensor)
         if PRESENCE_CATEGORY in categories:
             presence.append(sensor)
         for category in categories:
@@ -254,8 +294,12 @@ def house_layout(frame, catalogue):
     door_cycles = {name: {"contacts": contacts_by_device[name], "meters": meters,
                           "categories": _known_categories(devices[name], "device", catalogue)}
                    for name, meters in sorted(meters_by_device.items()) if name in contacts_by_device}
+    door_presence = ({name: {"contacts": contacts,
+                             "categories": _known_categories(devices[name], "device", catalogue)}
+                      for name, contacts in sorted(contacts_by_object.items())} if occupancy else {})
     return {"power_groups": power_groups, "state_groups": state_groups, "raw": raw, "unused_meters": unused,
-            "presence_sensors": presence, "door_cycles": door_cycles}
+            "presence_sensors": presence, "door_cycles": door_cycles, "door_presence": door_presence,
+            "occupancy_sensors": occupancy}
 
 
 def _scaled(value, sensor):
@@ -358,6 +402,49 @@ class _DoorCycle:
                 self.open is True and self.ran is True)
 
 
+class _DoorPresence:
+    """One object's door state and whether someone was detected in the house while it was closed.
+
+    Closing the door (open to closed) sets "seen" to False; a presence or weight
+    reading above its minimum while the door is closed sets it to True. While the
+    door is open the memory is frozen, so the person at the threshold does not
+    count. Everything is unknown at the start of the day; a missing door reading
+    makes both unknown; samples without any presence reading turn a known
+    "nobody seen" into unknown. Only sensor readings are used.
+    """
+
+    def __init__(self):
+        self.seen = None
+        self.open = None
+
+    def update(self, is_open, someone):
+        if is_open is None:
+            self.open = self.seen = None
+            return
+        closing = self.open is True and is_open is False
+        self.open = is_open
+        if is_open:
+            return
+        if closing:
+            self.seen = False
+        if someone is True:
+            self.seen = True
+        elif someone is None and self.seen is False:
+            self.seen = None
+
+    def sample(self):
+        """(observed, door open after a presence) for this sample."""
+        return (self.open is not None and (self.open is False or self.seen is not None),
+                self.open is True and self.seen is True)
+
+
+def contact_open(contacts, observations, catalogue):
+    """Whether any of an object's contacts is open; None when none has a reading."""
+    readings = [(sensor_reading(sensor, observations, catalogue), sensor) for sensor in contacts]
+    states = [value > number(sensor.get("min_val")) for value, sensor in readings if value is not None]
+    return any(states) if states else None
+
+
 def door_cycle_sample(item, observations, catalogue):
     """(door open, device on) for one device with a meter and a contact; None when unread."""
     readings = [(sensor_reading(sensor, observations, catalogue), sensor) for sensor in item["contacts"]]
@@ -394,6 +481,10 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
     memories = {name: _DoorCycle() for name in door_cycles}  # Kept for the whole day, across windows.
     cycle_tracks = {category: _Track() for item in door_cycles.values() for category in item["categories"]}
     raw_cycle_tracks = {meter["name"]: _Track() for item in door_cycles.values() for meter, _rated in item["meters"]}
+    door_presence, occupancy = layout.get("door_presence", {}), layout.get("occupancy_sensors", [])
+    presence_memories = {name: _DoorPresence() for name in door_presence}  # Kept for the whole day.
+    presence_tracks = {category: _Track() for item in door_presence.values() for category in item["categories"]}
+    raw_presence_tracks = {sensor["name"]: _Track() for item in door_presence.values() for sensor in item["contacts"]}
     presence = layout["presence_sensors"]
     windows = int((frames[-1]["time_seconds"] - start) // window_seconds)
     position = 0
@@ -402,7 +493,8 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
     for window in range(windows):
         end = start + (window + 1) * window_seconds
         for track in (*power_tracks.values(), *state_tracks.values(), *raw_tracks.values(),
-                      *cycle_tracks.values(), *raw_cycle_tracks.values()):
+                      *cycle_tracks.values(), *raw_cycle_tracks.values(),
+                      *presence_tracks.values(), *raw_presence_tracks.values()):
             track.reset()
         tokens, nobody = [], 0
         while position < len(frames) and frames[position]["time_seconds"] < end:
@@ -428,6 +520,21 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
             for name, item in door_cycles.items():
                 for meter, _rated in item["meters"]:
                     raw_cycle_tracks[meter["name"]].add(*states[name], None)
+            if door_presence:
+                observed_someone, someone, _value = room_sample(occupancy, observations, catalogue)
+                someone = someone if observed_someone else None
+                presence_states = {}
+                for name, item in door_presence.items():
+                    presence_memories[name].update(contact_open(item["contacts"], observations, catalogue), someone)
+                    presence_states[name] = presence_memories[name].sample()
+                for category, track in presence_tracks.items():
+                    members = [presence_states[name] for name, item in door_presence.items()
+                               if category in item["categories"]]
+                    active = any(item_active for _observed, item_active in members)
+                    track.add(active or all(observed for observed, _active in members), active, None)
+                for name, item in door_presence.items():
+                    for contact in item["contacts"]:
+                        raw_presence_tracks[contact["name"]].add(*presence_states[name], None)
             if presence:
                 observed, active, _value = room_sample(presence, observations, catalogue)
                 nobody += observed and not active
@@ -452,6 +559,12 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
             prefix, state = f"{group}__{POWER_CATEGORY}__door_open_after_cycle_", track.state()
             if f"{prefix}available" not in features:
                 raise ValueError(f"No door-open-after-cycle column for {group}; the category dictionary changed.")
+            features.update({f"{prefix}available": 1, f"{prefix}observed": state["observed"],
+                             f"{prefix}fraction": state["active_fraction"]})
+        for group, track in presence_tracks.items():
+            prefix, state = f"{group}__{PRESENCE_CATEGORY}__door_open_after_presence_", track.state()
+            if f"{prefix}available" not in features:
+                raise ValueError(f"No door-open-after-presence column for {group}; the category dictionary changed.")
             features.update({f"{prefix}available": 1, f"{prefix}observed": state["observed"],
                              f"{prefix}fraction": state["active_fraction"]})
         for (group, category), track in state_tracks.items():
@@ -481,6 +594,10 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
             state = track.state()
             raw.update({f"{name}__door_open_after_cycle_observed": state["observed"],
                         f"{name}__door_open_after_cycle_fraction": state["active_fraction"]})
+        for name, track in raw_presence_tracks.items():
+            state = track.state()
+            raw.update({f"{name}__door_open_after_presence_observed": state["observed"],
+                        f"{name}__door_open_after_presence_fraction": state["active_fraction"]})
         yield ({**identity, **{name: _format_number(value) for name, value in {**features, **context}.items()}},
                {**identity, **{name: value if value == "" else _format_number(value) for name, value in raw.items()}})
 
@@ -618,8 +735,16 @@ def _layout_summary(layout):
         for category in item["categories"]:
             cycles.setdefault(f"{category}__{POWER_CATEGORY}__door_open_after_cycle", []).extend(
                 [meter["name"] for meter, _rated in item["meters"]] + [sensor["name"] for sensor in item["contacts"]])
+    presence = {}
+    if layout.get("door_presence"):
+        occupancy = [sensor["name"] for sensor in layout.get("occupancy_sensors", [])]
+        for item in layout["door_presence"].values():
+            for category in item["categories"]:
+                presence.setdefault(f"{category}__{PRESENCE_CATEGORY}__door_open_after_presence", set()).update(
+                    [sensor["name"] for sensor in item["contacts"]] + occupancy)
     return {"object_groups": view(False), "room_groups": view(True),
             "door_cycle_groups": {group: sorted(sensors) for group, sensors in sorted(cycles.items())},
+            "door_presence_groups": {group: sorted(sensors) for group, sensors in sorted(presence.items())},
             "meters_without_device": sorted(layout["unused_meters"])}
 
 
@@ -635,8 +760,10 @@ def features_markdown(metadata):
     columns = metadata["feature_columns"]
     present = {group for house in houses.values() for view in ("object_groups", "room_groups")
                for group in house[view]}
-    cycles = {group for house in houses.values() for group in house.get("door_cycle_groups", {})}
-    used = {column for column in columns if column.rsplit("__", 1)[0] in present and "__door_open_after_cycle_" not in column}
+    cycles = {group for house in houses.values() for key in ("door_cycle_groups", "door_presence_groups")
+              for group in house.get(key, {})}
+    used = {column for column in columns if column.rsplit("__", 1)[0] in present
+            and "__door_open_after_" not in column}
     used |= {column for column in columns if column.rsplit("_", 1)[0] in cycles}
     used |= {column for column in columns if column.startswith("house__")}
     lines = [
@@ -679,6 +806,9 @@ def features_markdown(metadata):
     lines += _table([(f"`{key}`", notes.get(f"<group>__<Sensor category>__{key}")
                       or notes.get(f"<room>__Sensor_Temperature__{key}", ""))
                      for key in dict.fromkeys([*STATE_KEYS, *LEVEL_KEYS])], ("Key", "Meaning"))
+    lines += ["", "Extra keys of the object view's `Sensor_Presence` group (objects with a linked contact):", ""]
+    lines += _table([(f"`{key}`", notes[f"<group>__Sensor_Presence__{key}"]) for key in PRESENCE_MEMORY_KEYS],
+                    ("Key", "Meaning"))
     for title, view, label in (("2a. Object view", "object_groups", "Object and sensor category"),
                                ("2b. Room view", "room_groups", "Room and sensor category")):
         shown = sorted({group for house in houses.values() for group in house[view]})
@@ -686,11 +816,15 @@ def features_markdown(metadata):
                   "omitted; their columns are always 0):", ""]
         lines += _table([(group, *(", ".join(houses[house][view].get(group, [])) or "-" for house in houses))
                          for group in shown], (label, *houses))
-    cycle_groups = sorted({group for house in houses.values() for group in house.get("door_cycle_groups", {})})
-    if cycle_groups:
-        lines += ["", "Meters and contacts behind the door-open-after-cycle signal (`door_open_after_cycle_*`):", ""]
-        lines += _table([(group, *(", ".join(houses[house].get("door_cycle_groups", {}).get(group, [])) or "-"
-                                   for house in houses)) for group in cycle_groups], ("Group", *houses))
+    for key, title in (("door_cycle_groups", "Meters and contacts behind the door-open-after-cycle signal "
+                                             "(`door_open_after_cycle_*`):"),
+                       ("door_presence_groups", "Contacts and presence/weight sensors behind the "
+                                                "door-open-after-presence signal (`door_open_after_presence_*`):")):
+        shown = sorted({group for house in houses.values() for group in house.get(key, {})})
+        if shown:
+            lines += ["", title, ""]
+            lines += _table([(group, *(", ".join(houses[house].get(key, {}).get(group, [])) or "-"
+                                       for house in houses)) for group in shown], ("Group", *houses))
     house_columns = [column for column in columns if column.startswith("house__")]
     if house_columns:
         lines += ["", "### 2c. Whole house", ""]
@@ -702,7 +836,8 @@ def features_markdown(metadata):
               "`windows_raw_ids.csv` has, for each original sensor, `<sensor_id>__<key>` with key "
               + ", ".join(f"`{key}`" for key in RAW_KEYS) + ": raw values (watts for meters, 0/1 for presence). "
               "A meter whose device has a linked contact also has "
-              + ", ".join(f"`{key}`" for key in RAW_CYCLE_MEMORY_KEYS) + ". "
+              + ", ".join(f"`{key}`" for key in RAW_CYCLE_MEMORY_KEYS) + ", and a contact linked to an object "
+              + ", ".join(f"`{key}`" for key in RAW_PRESENCE_MEMORY_KEYS) + ". "
               "A sensor that the house does not have is left empty.", "",
               "## 5. Inputs of the experiments (scripts/run_har_experiments.py)", ""]
     lines += _table([

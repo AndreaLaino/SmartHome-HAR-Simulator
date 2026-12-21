@@ -351,6 +351,46 @@ class BuildWindowDatasetTests(unittest.TestCase):
                           ("1", "0"), ("1", "0"), ("0", "0")])
         self.assertEqual(raw[("Home_E", 2)]["dish_meter__door_open_after_cycle_fraction"], "0")
 
+    def test_door_open_after_presence_tells_leaving_from_entering(self):
+        from scripts.run_har_experiments import masked_columns
+
+        devices = [{"name": "entrance", "type": "Front Door", "x": 50.0, "y": 90.0, "object_kind": "fixture",
+                    "categories": ["Device_Entrance"]}]
+        sensors = [{"name": "door_contact", "type": "Switch", "x": 0.0, "y": 0.0, "min_val": 0.0, "max_val": 1.0,
+                    "associated_device": "entrance", "categories": ["Sensor_Contact"]},
+                   {"name": "hall_pir", "type": "PIR", "x": 10.0, "y": 10.0, "min_val": 0.0, "max_val": 1.0,
+                    "categories": ["Sensor_Presence"]}]
+        # (door, presence) per 60 s window; the PIR also sees the person at the open door.
+        plan = [(0, 1), (1, 1), (0, 0), (0, None),  # inside, leaving, outside, presence reading missing
+                (1, 1), (0, 1),                     # entering after the missing reading: unknown
+                (1, 1), (0, 0), (1, 1)]             # leaving again, outside, entering
+        samples = [sample for sample in plan for _ in range(2)] + [plan[-1]]
+        frames = [{"time_seconds": 30.0 * step, "clock_seconds": 30.0 * step, "labels": [],
+                   "rooms": [KITCHEN], "devices": devices, "sensors": sensors,
+                   "sensor_states": {"door_contact": {"state": [door]},
+                                     "hall_pir": {"state": [] if pir is None else [pir]}}}
+                  for step, (door, pir) in enumerate(samples)]
+        session = day("f1", "Home_F", home_a(), A_DAY)
+        session["frames"] = frames
+        self.write(session)
+        metadata = build(self.archive, self.output, houses=["Home_F"])
+        rows, raw = self.rows(), self.rows("windows_raw_ids.csv")
+        prefix = "Device_Entrance__Sensor_Presence__door_open_after_presence_"
+        expected = [("1", "0"), ("1", "1"), ("1", "0"), ("1", "0"), ("0", "0"), ("1", "0"),
+                    ("1", "1"), ("1", "0"), ("1", "0")]
+        self.assertEqual([(rows[("Home_F", window)][f"{prefix}observed"], rows[("Home_F", window)][f"{prefix}fraction"])
+                          for window in range(9)], expected)
+        self.assertEqual([(raw[("Home_F", window)]["door_contact__door_open_after_presence_observed"],
+                           raw[("Home_F", window)]["door_contact__door_open_after_presence_fraction"])
+                          for window in range(9)], expected)
+        self.assertEqual(rows[("Home_F", 0)][f"{prefix}available"], "1")
+        self.assertEqual(metadata["houses"]["Home_F"]["door_presence_groups"],
+                         {"Device_Entrance__Sensor_Presence__door_open_after_presence": ["door_contact", "hall_pir"]})
+        # The memory needs presence sensors, so removing them (E4) removes it too.
+        self.assertTrue({f"{prefix}{key}" for key in ("available", "observed", "fraction")}
+                        <= set(masked_columns(metadata["feature_columns"], "presence")))
+        self.assertIn("door_open_after_presence_fraction", (self.output / "features.md").read_text(encoding="utf-8"))
+
     def test_days_recorded_before_a_later_built_in_category_share_the_columns(self):
         old = day("a2", "Home_A", home_a(), A_DAY, index=1)
         del old["catalogue"]["device_categories"]["Device_Entrance"]
