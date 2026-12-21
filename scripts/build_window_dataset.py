@@ -24,6 +24,15 @@ sensors report whether one exists, the share of samples with a reading, the
 share of the window with a sensor active and the number of activations;
 temperature uses its mean normalized value and its change within the window,
 and appears only in the room view.
+- Object view only, for devices with both a linked meter and a linked contact
+  (an appliance door): whether a door is open on a device that has run since
+  that door was last closed. It tells unloading (door open after a cycle) from
+  loading (door open, no cycle since it was last closed), which otherwise give
+  the same readings; each device uses only its own door. It is derived from the
+  meter and the contact only and follows the day from its start. The memory is
+  unknown at the start of the day and after a missing door reading (a closing
+  may have been missed); a missing meter reading also makes "no run yet"
+  unknown. It is named under Sensor_Power, so removing meters also removes it.
 - For the whole house: the share of the window in which no presence sensor
   detects anyone. It comes from the sensors, not from the routine, so it is
   also 1 when the person is in a room without presence sensors.
@@ -81,6 +90,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from har import storage  # noqa: E402
+from har.catalogue import with_later_built_ins  # noqa: E402
 from har.features import ROOMS, _known_categories, _room_at, number  # noqa: E402
 from har.temporal import DAY_SECONDS  # noqa: E402
 from models import is_fixture  # noqa: E402
@@ -88,7 +98,7 @@ from scripts.export_har_dataset import (  # noqa: E402
     NO_ACTIVITY, _clock_text, _format_number, independent_day_error, sensor_reading)
 from scripts.output_folder import check_destination, is_earlier_output, publish  # noqa: E402
 
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 DEFAULT_WINDOW_SECONDS = 60
 # A device counts as on above this share of its rated power.
 ON_THRESHOLD = 0.05
@@ -98,6 +108,9 @@ HOUSE_PRESENCE_COLUMNS = ("house__Sensor_Presence__available", "house__Sensor_Pr
 CONTEXT_COLUMNS = ("time_sin", "time_cos", "weekday_sin", "weekday_cos")
 LEVEL_MEASUREMENTS = {"temperature"}
 DEVICE_KEYS = ("available", "observed", "on_fraction", "onsets", "power_norm_mean", "power_norm_max")
+# Object view only: memory of a device's run since its linked contact last closed.
+CYCLE_MEMORY_KEYS = ("door_open_after_cycle_available", "door_open_after_cycle_observed", "door_open_after_cycle_fraction")
+RAW_CYCLE_MEMORY_KEYS = ("door_open_after_cycle_observed", "door_open_after_cycle_fraction")
 STATE_KEYS = ("available", "observed", "active_fraction", "onsets")
 LEVEL_KEYS = ("available", "observed", "mean_norm", "delta_norm")
 RAW_KEYS = ("observed", "mean", "max", "active_fraction", "onsets")
@@ -127,6 +140,20 @@ COLUMN_NOTES = {
     "<group>__Sensor_Power__power_norm_mean": "Mean over the window of the highest power/rated power ratio among "
                                               "the group's devices.",
     "<group>__Sensor_Power__power_norm_max": "Maximum of that ratio within the window.",
+    "<group>__Sensor_Power__door_open_after_cycle_available": "Object view only: 1 when a device of this category "
+                                                              "has both a meter and a linked contact (its door).",
+    "<group>__Sensor_Power__door_open_after_cycle_observed": "Share of samples in which the signal is known: one "
+                                                             "such device has its door open after a run, or every "
+                                                             "such device has a door reading and, if its door is "
+                                                             "open, a known memory of whether it has run since that "
+                                                             "door was last closed. "
+                                                             "The memory is unknown at the start of the day and "
+                                                             "after a missing door reading.",
+    "<group>__Sensor_Power__door_open_after_cycle_fraction": "Share of the window's samples in which such a device "
+                                                             "has its door open and has run (meter on) since that "
+                                                             "door was last closed: 1 while unloading after a cycle, "
+                                                             "0 while loading. Derived from the meter and the "
+                                                             "contact only.",
     "<group>__<Sensor category>__available": "1 when the house has a sensor of this category linked to an object "
                                              "of this category (object view) or in this room type (room view).",
     "<group>__<Sensor category>__observed": "Share of samples with a reading from those sensors.",
@@ -147,6 +174,8 @@ COLUMN_NOTES = {
     "weekday_sin": "Context, not a semantic feature: sine of the synthetic weekday (day 1 = Monday, 7 day period).",
     "weekday_cos": "Context, not a semantic feature: cosine of the synthetic weekday (day 1 = Monday, 7 day period).",
     "<sensor_id>__<key>": "windows_raw_ids.csv only: raw readings of one original sensor (watts for meters).",
+    "<meter_id>__door_open_after_cycle_<key>": "windows_raw_ids.csv only: the same door-open-after-cycle signal "
+                                               "for a meter whose device has a linked contact.",
 }
 
 
@@ -168,11 +197,15 @@ def feature_columns(catalogue):
     """
     sensor_categories = sorted(catalogue["sensor_categories"])
     object_categories = [category for category in sensor_categories if not _level(category, catalogue)]
+    contacts = any(definition["measurement"] == "contact" for definition in catalogue["sensor_categories"].values())
+    devices = set(catalogue["device_categories"])
     columns = []
     for group, categories in ([(device, object_categories) for device in sorted(catalogue["device_categories"])]
                               + [(room, sensor_categories) for room in ROOMS]):
         for category in categories:
             columns.extend(f"{group}__{category}__{key}" for key in _group_keys(category, catalogue))
+            if category == POWER_CATEGORY and group in devices and contacts:
+                columns.extend(f"{group}__{category}__{key}" for key in CYCLE_MEMORY_KEYS)
     if PRESENCE_CATEGORY in catalogue["sensor_categories"]:
         columns.extend(HOUSE_PRESENCE_COLUMNS)
     return columns
@@ -186,9 +219,12 @@ def house_layout(frame, catalogue):
     """Group the house's sensors by (object category or room type, sensor category).
 
     power_groups hold (meter, rated power) pairs; state_groups hold the other sensors.
+    door_cycles holds, for each device with both a meter and a linked contact, its
+    contacts, meters and categories (the door-open-after-cycle signal).
     """
     devices = {device["name"]: device for device in frame.get("devices", [])}
     power_groups, state_groups, raw, unused, presence = {}, {}, {}, [], []
+    meters_by_device, contacts_by_device = {}, {}
     for sensor in frame.get("sensors", []):
         categories = _known_categories(sensor, "sensor", catalogue)
         device = devices.get(sensor.get("associated_device"))
@@ -201,18 +237,25 @@ def house_layout(frame, catalogue):
                 continue
             rated = _rated_power(device)
             raw[sensor["name"]] = (sensor, rated)
+            meters_by_device.setdefault(device["name"], []).append((sensor, rated))
             for group in [*objects, room]:
                 power_groups.setdefault((group, POWER_CATEGORY), []).append((sensor, rated))
             continue
         raw[sensor["name"]] = (sensor, None)
+        if device is not None and not is_fixture(device) and any(
+                catalogue["sensor_categories"][category]["measurement"] == "contact" for category in categories):
+            contacts_by_device.setdefault(device["name"], []).append(sensor)
         if PRESENCE_CATEGORY in categories:
             presence.append(sensor)
         for category in categories:
             groups = [room] if _level(category, catalogue) else [*objects, room]
             for group in groups:
                 state_groups.setdefault((group, category), []).append(sensor)
+    door_cycles = {name: {"contacts": contacts_by_device[name], "meters": meters,
+                          "categories": _known_categories(devices[name], "device", catalogue)}
+                   for name, meters in sorted(meters_by_device.items()) if name in contacts_by_device}
     return {"power_groups": power_groups, "state_groups": state_groups, "raw": raw, "unused_meters": unused,
-            "presence_sensors": presence}
+            "presence_sensors": presence, "door_cycles": door_cycles}
 
 
 def _scaled(value, sensor):
@@ -283,6 +326,46 @@ class _Track:
                 "onsets": self.onsets}
 
 
+class _DoorCycle:
+    """One device's door state and whether it has run since that door last closed.
+
+    Closing the door (open to closed) sets "ran" to False; a meter reading above
+    the on threshold sets it to True. Everything is unknown (None) at the start
+    of the day. A missing door reading makes both unknown, since a closing may
+    have been missed; a missing meter reading turns a known "not yet run" into
+    unknown, since a run may have been missed. Only sensor readings are used.
+    """
+
+    def __init__(self):
+        self.ran = None
+        self.open = None
+
+    def update(self, is_open, running):
+        if is_open is None:
+            self.open = self.ran = None
+            return
+        if self.open is True and is_open is False:
+            self.ran = False
+        self.open = is_open
+        if running is True:
+            self.ran = True
+        elif running is None and self.ran is False:
+            self.ran = None
+
+    def sample(self):
+        """(observed, door open after a run) for this sample."""
+        return (self.open is not None and (self.open is False or self.ran is not None),
+                self.open is True and self.ran is True)
+
+
+def door_cycle_sample(item, observations, catalogue):
+    """(door open, device on) for one device with a meter and a contact; None when unread."""
+    readings = [(sensor_reading(sensor, observations, catalogue), sensor) for sensor in item["contacts"]]
+    states = [value > number(sensor.get("min_val")) for value, sensor in readings if value is not None]
+    observed, running, _ratio = device_sample(item["meters"], observations, catalogue)
+    return (any(states) if states else None), (running if observed else None)
+
+
 def _majority(tokens):
     """Majority label; ties go to the label seen first. None stands for unknown."""
     counts = Counter(tokens)
@@ -307,6 +390,10 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
     power_tracks = {key: _Track() for key in layout["power_groups"]}
     state_tracks = {key: _Track() for key in layout["state_groups"]}
     raw_tracks = {name: _Track() for name in layout["raw"]}
+    door_cycles = layout.get("door_cycles", {})
+    memories = {name: _DoorCycle() for name in door_cycles}  # Kept for the whole day, across windows.
+    cycle_tracks = {category: _Track() for item in door_cycles.values() for category in item["categories"]}
+    raw_cycle_tracks = {meter["name"]: _Track() for item in door_cycles.values() for meter, _rated in item["meters"]}
     presence = layout["presence_sensors"]
     windows = int((frames[-1]["time_seconds"] - start) // window_seconds)
     position = 0
@@ -314,7 +401,8 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
             "day": days["day_index"] + 1, "routine_seed": days["seed"], "day_seed": days["day_seed"]}
     for window in range(windows):
         end = start + (window + 1) * window_seconds
-        for track in (*power_tracks.values(), *state_tracks.values(), *raw_tracks.values()):
+        for track in (*power_tracks.values(), *state_tracks.values(), *raw_tracks.values(),
+                      *cycle_tracks.values(), *raw_cycle_tracks.values()):
             track.reset()
         tokens, nobody = [], 0
         while position < len(frames) and frames[position]["time_seconds"] < end:
@@ -327,6 +415,19 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
                 state_tracks[key].add(*room_sample(sensors, observations, catalogue))
             for name, (sensor, rated) in layout["raw"].items():
                 raw_tracks[name].add(*raw_sample(sensor, rated, observations, catalogue))
+            states = {}
+            for name, item in door_cycles.items():
+                memories[name].update(*door_cycle_sample(item, observations, catalogue))
+                states[name] = memories[name].sample()
+            for category, track in cycle_tracks.items():
+                members = [states[name] for name, item in door_cycles.items() if category in item["categories"]]
+                # Each device answers for its own door: another device's finished cycle never marks this one.
+                # The group is known when one device is known active or every device is known.
+                active = any(item_active for _observed, item_active in members)
+                track.add(active or all(observed for observed, _active in members), active, None)
+            for name, item in door_cycles.items():
+                for meter, _rated in item["meters"]:
+                    raw_cycle_tracks[meter["name"]].add(*states[name], None)
             if presence:
                 observed, active, _value = room_sample(presence, observations, catalogue)
                 nobody += observed and not active
@@ -347,6 +448,12 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
                              f"{prefix}on_fraction": state["active_fraction"], f"{prefix}onsets": state["onsets"],
                              f"{prefix}power_norm_mean": sum(values) / len(values) if values else 0.0,
                              f"{prefix}power_norm_max": max(values) if values else 0.0})
+        for group, track in cycle_tracks.items():
+            prefix, state = f"{group}__{POWER_CATEGORY}__door_open_after_cycle_", track.state()
+            if f"{prefix}available" not in features:
+                raise ValueError(f"No door-open-after-cycle column for {group}; the category dictionary changed.")
+            features.update({f"{prefix}available": 1, f"{prefix}observed": state["observed"],
+                             f"{prefix}fraction": state["active_fraction"]})
         for (group, category), track in state_tracks.items():
             prefix = f"{group}__{category}__"
             if f"{prefix}available" not in features:
@@ -370,6 +477,10 @@ def session_windows(session, layout, columns, raw_columns, window_seconds):
             raw.update({f"{name}__{key}": value for key, value in track.state().items()})
             raw.update({f"{name}__mean": sum(values) / len(values) if values else 0.0,
                         f"{name}__max": max(values) if values else 0.0})
+        for name, track in raw_cycle_tracks.items():
+            state = track.state()
+            raw.update({f"{name}__door_open_after_cycle_observed": state["observed"],
+                        f"{name}__door_open_after_cycle_fraction": state["active_fraction"]})
         yield ({**identity, **{name: _format_number(value) for name, value in {**features, **context}.items()}},
                {**identity, **{name: value if value == "" else _format_number(value) for name, value in raw.items()}})
 
@@ -419,8 +530,9 @@ def house_signature(session):
 def generation_key(session):
     """House identity, house configuration and settings shared by the days of one generation.
 
-    All settings but the day number, the day seed and the number of days requested: asking for more
-    days with the same settings reuses the saved days and adds new ones to the same generation.
+    All settings but the day number, the day seed, the number of days requested and the routine's
+    name and assumptions: asking for more days with the same settings reuses the saved days and
+    adds new ones to the same generation.
     Day seeds depend on the house identity, so a house given a new identity starts a new
     generation, and so do days sampled at another interval, with other starting temperatures,
     or after the house was edited. Walls and doors count only through the recorded PIR coverage.
@@ -428,6 +540,11 @@ def generation_key(session):
     generator = session["generator"]
     settings = {key: value for key, value in generator["independent_days"].items()
                 if key not in ("day_index", "day_seed", "count")}
+    # The routine's name and assumptions do not change any observation: days the generator
+    # reused under a renamed routine stay in the same generation as the new ones.
+    if isinstance(settings.get("original_plan"), dict):
+        settings["original_plan"] = {key: value for key, value in settings["original_plan"].items()
+                                     if key not in ("name", "assumptions")}
     return json.dumps({"house_id": session.get("house_id"), "house_signature": house_signature(session),
                        "sample_seconds": generator.get("sample_seconds"),
                        "temperature_simulation": generator.get("temperature_simulation"), **settings}, sort_keys=True)
@@ -496,7 +613,13 @@ def _layout_summary(layout):
         return {f"{group}__{category}": sorted(sensors)
                 for (group, category), sensors in sorted(groups.items()) if (group in ROOMS) == rooms}
 
+    cycles = {}
+    for item in layout.get("door_cycles", {}).values():
+        for category in item["categories"]:
+            cycles.setdefault(f"{category}__{POWER_CATEGORY}__door_open_after_cycle", []).extend(
+                [meter["name"] for meter, _rated in item["meters"]] + [sensor["name"] for sensor in item["contacts"]])
     return {"object_groups": view(False), "room_groups": view(True),
+            "door_cycle_groups": {group: sorted(sensors) for group, sensors in sorted(cycles.items())},
             "meters_without_device": sorted(layout["unused_meters"])}
 
 
@@ -512,7 +635,9 @@ def features_markdown(metadata):
     columns = metadata["feature_columns"]
     present = {group for house in houses.values() for view in ("object_groups", "room_groups")
                for group in house[view]}
-    used = {column for column in columns if column.rsplit("__", 1)[0] in present}
+    cycles = {group for house in houses.values() for group in house.get("door_cycle_groups", {})}
+    used = {column for column in columns if column.rsplit("__", 1)[0] in present and "__door_open_after_cycle_" not in column}
+    used |= {column for column in columns if column.rsplit("_", 1)[0] in cycles}
     used |= {column for column in columns if column.startswith("house__")}
     lines = [
         "# Window dataset: columns and features", "",
@@ -547,7 +672,8 @@ def features_markdown(metadata):
               "fixture under a weight sensor...); in the room view it is the room type. Sensors not linked to an "
               "object (such as PIRs) and temperature appear only in the room view.", "",
               "Keys of meters (`Sensor_Power`):", ""]
-    lines += _table([(f"`{key}`", notes[f"<group>__Sensor_Power__{key}"]) for key in DEVICE_KEYS], ("Key", "Meaning"))
+    lines += _table([(f"`{key}`", notes[f"<group>__Sensor_Power__{key}"]) for key in (*DEVICE_KEYS, *CYCLE_MEMORY_KEYS)],
+                    ("Key", "Meaning"))
     lines += ["", "Keys of other sensors (temperature uses `mean_norm` and `delta_norm` instead of "
               "`active_fraction` and `onsets`):", ""]
     lines += _table([(f"`{key}`", notes.get(f"<group>__<Sensor category>__{key}")
@@ -560,6 +686,11 @@ def features_markdown(metadata):
                   "omitted; their columns are always 0):", ""]
         lines += _table([(group, *(", ".join(houses[house][view].get(group, [])) or "-" for house in houses))
                          for group in shown], (label, *houses))
+    cycle_groups = sorted({group for house in houses.values() for group in house.get("door_cycle_groups", {})})
+    if cycle_groups:
+        lines += ["", "Meters and contacts behind the door-open-after-cycle signal (`door_open_after_cycle_*`):", ""]
+        lines += _table([(group, *(", ".join(houses[house].get("door_cycle_groups", {}).get(group, [])) or "-"
+                                   for house in houses)) for group in cycle_groups], ("Group", *houses))
     house_columns = [column for column in columns if column.startswith("house__")]
     if house_columns:
         lines += ["", "### 2c. Whole house", ""]
@@ -570,6 +701,8 @@ def features_markdown(metadata):
     lines += ["", "## 4. Raw-ID table", "",
               "`windows_raw_ids.csv` has, for each original sensor, `<sensor_id>__<key>` with key "
               + ", ".join(f"`{key}`" for key in RAW_KEYS) + ": raw values (watts for meters, 0/1 for presence). "
+              "A meter whose device has a linked contact also has "
+              + ", ".join(f"`{key}`" for key in RAW_CYCLE_MEMORY_KEYS) + ". "
               "A sensor that the house does not have is left empty.", "",
               "## 5. Inputs of the experiments (scripts/run_har_experiments.py)", ""]
     lines += _table([
@@ -617,7 +750,9 @@ def build(archive: Path, output: Path, *, houses=(), window_seconds=DEFAULT_WIND
                 if problem is not None:
                     skipped.append({"file": str(problem[0]), "error": problem[1]})
                     continue
-                catalogue = session["catalogue"]
+                # Days recorded before a built-in category existed cannot use it: in memory only, add
+                # such later built-ins so that older and newer days of a house share one column set.
+                catalogue = session["catalogue"] = with_later_built_ins(session["catalogue"])
                 categories = (sorted(catalogue["device_categories"]), sorted(catalogue["sensor_categories"]),
                               {name: catalogue["sensor_categories"][name]["measurement"]
                                for name in catalogue["sensor_categories"]})

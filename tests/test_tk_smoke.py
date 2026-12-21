@@ -497,6 +497,22 @@ class TkSmokeTests(unittest.TestCase):
         self.assertEqual({session["generator"]["sample_seconds"] for session in sessions}, {300})
         self.assertEqual(har_storage.list_model_metadata(), [])
         self.assertEqual((self.ctx.read_devices, self.ctx.read_sensors, self.ctx.har_config), before)
+        # Days saved before Device_Entrance existed are reused when more days are requested.
+        for session in sessions:
+            path = har_storage.session_path(session["session_id"])
+            stored = har_storage.read_json(path)
+            del stored["catalogue"]["device_categories"]["Device_Entrance"]
+            del stored["catalogue"]["device_types"]["Front Door"]
+            har_storage.atomic_json(path, stored)
+        routine.day_count.set("3")
+        with patch.object(routine, "_train_and_try"):
+            routine.generate_days_button.invoke()
+            self._wait_for_routine(routine)
+        self.assertIn("3 independent days", routine.status.get())
+        catalogues = [har_storage.read_json(har_storage.session_path(item["session_id"]))["catalogue"]
+                      for item in har_storage.list_sessions()]
+        self.assertEqual(sorted("Device_Entrance" in catalogue["device_categories"] for catalogue in catalogues),
+                         [False, False, True])
 
     def test_routine_generator_shows_active_house_and_blocks_proposal_for_empty_map(self):
         from app.ui.routine_generator import open_routine_generator
@@ -2466,6 +2482,36 @@ class TkSmokeTests(unittest.TestCase):
         self.assertIn("oven", dialog.associated_device_combobox["values"])
         self.assertNotIn("wc", dialog.associated_device_combobox["values"])
         self.assertNotIn("lamp", dialog.associated_device_combobox["values"])
+        # A Switch may be linked to an object (its door) or left unlinked to follow map doors.
+        self.ctx.read_devices.append(Fixture("entrance", 160, 130, "Front Door"))
+        dialog.sensor_type.set("Switch")
+        dialog.sensor_type.event_generate("<<ComboboxSelected>>")
+        self.pump()
+        self.assertEqual(dialog.associated_device_combobox.winfo_manager(), "grid")
+        self.assertEqual(dialog.associated_device_combobox.get(), "None")
+        self.assertTrue({"oven", "entrance"} <= set(dialog.associated_device_combobox["values"]))
+        dialog.apply()
+        self.assertIsNone(dialog.result[-1])
+        dialog.associated_device_combobox.set("oven")
+        dialog.apply()
+        self.assertEqual((dialog.result[1], dialog.result[-1]), ("Switch", "oven"))
+        frame.destroy()
+
+    def test_device_dialog_offers_a_door_contact_for_appliances_and_the_front_door(self):
+        self.load_home()
+        frame = tk.Frame(self.window)
+        dialog = device.DeviceDialog.__new__(device.DeviceDialog)
+        dialog.body(frame)
+        dialog.add_sensor_checkbox.invoke()
+        self.assertIn("Switch", dialog.sensor_type["values"])
+        dialog.object_kind.set("Non-electrical object")
+        dialog.object_kind.event_generate("<<ComboboxSelected>>")
+        dialog.device_category.set("Device_Entrance")
+        dialog.device_category.event_generate("<<ComboboxSelected>>")
+        self.pump()
+        self.assertEqual(dialog.device_type.get(), "Front Door")
+        self.assertIn("Switch", dialog.sensor_type["values"])
+        self.assertNotIn("Smart Meter", dialog.sensor_type["values"])
         frame.destroy()
 
     def test_fixture_occupancy_and_external_meter_do_not_interrupt_advance_or_recording(self):

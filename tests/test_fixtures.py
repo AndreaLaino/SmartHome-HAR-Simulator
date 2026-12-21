@@ -104,6 +104,19 @@ class FixtureTests(unittest.TestCase):
                 objects[0].x += 25
                 self.assertEqual((sensors[0].x, sensors[0].y), old_position)
 
+    def test_switch_links_to_appliances_and_fixtures_and_front_door_is_an_entrance(self):
+        from har.catalogue import categories_for, default_catalogue
+
+        washer = Device("washer", 50, 50, "Washing_Machine", 500, 0, 300, 500)
+        entrance = Fixture("entrance", 200, 50, "Front Door")
+        for obj in (washer, entrance):
+            contact = sensor.create_associated_sensor(obj, "Switch", [])
+            self.assertEqual((contact.type, contact.associated_device, contact.min_val, contact.max_val),
+                             ("Switch", obj.name, 0, 1))
+        self.assertIn("Front Door", FIXTURE_TYPES)
+        self.assertEqual(categories_for(entrance, "device", default_catalogue()), ["Device_Entrance"])
+        self.assertEqual(device.get_device_params("Front Door")["power"], None)
+
     def test_weight_observes_linked_object_after_the_sensor_is_moved(self):
         obj = Fixture("wc", 50, 50, "Toilet")
         load = sensor.create_associated_sensor(obj, "Weight", [])

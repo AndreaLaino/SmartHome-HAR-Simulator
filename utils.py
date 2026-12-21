@@ -385,6 +385,7 @@ def intersect(x1, y1, x2, y2, x3, y3, x4, y4):
     return False
 
 def find_switch_sensors_by_doors(doors, sensors):
+    """Unlinked Switches near a map door follow it; a Switch linked to an object never does."""
     results = []
     for door in doors:
         x1, y1, x2, y2, state_p = door.x1, door.y1, door.x2, door.y2, door.state
@@ -393,7 +394,7 @@ def find_switch_sensors_by_doors(doors, sensors):
         center_y = (y1 + y2) / 2
         associated_sensors = []
         for sensor in sensors:
-            is_switch = sensor.type == "Switch"
+            is_switch = sensor.type == "Switch" and not getattr(sensor, "associated_device", None)
             x, y = sensor.x, sensor.y
             
             if is_switch and calculate_distance(center_x, center_y, x, y) < 50:

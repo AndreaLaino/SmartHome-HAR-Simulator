@@ -13,7 +13,7 @@ from models import is_fixture
 
 
 def _linked_sensors(frame, catalogue):
-    meters, weights, pirs = defaultdict(list), defaultdict(list), []
+    meters, weights, contacts, pirs = defaultdict(list), defaultdict(list), defaultdict(list), []
     definitions = catalogue["sensor_categories"]
     for sensor in frame["sensors"]:
         measurements = {definitions.get(category_name(category, "sensor", catalogue), {}).get("measurement")
@@ -22,9 +22,11 @@ def _linked_sensors(frame, catalogue):
             meters[sensor["associated_device"]].append(sensor["name"])
         if "weight" in measurements and sensor.get("associated_device"):
             weights[sensor["associated_device"]].append(sensor["name"])
+        if "contact" in measurements and sensor.get("associated_device"):
+            contacts[sensor["associated_device"]].append(sensor["name"])
         if sensor["type"].upper() == "PIR" and "presence" in measurements:
             pirs.append(sensor["name"])
-    return meters, weights, pirs
+    return meters, weights, pirs, contacts
 
 
 def _presence_places(frame, device, place):
@@ -38,7 +40,7 @@ def _presence_places(frame, device, place):
 
 
 def _conditions(frame, alternatives, catalogue, links):
-    meters, weights, pirs = links
+    meters, weights, pirs, _contacts = links
     coverage = (frame.get("pir_context") or {}).get("covered_objects", {})
     for device in frame["devices"]:
         name = device["name"]
@@ -73,21 +75,24 @@ def _cycle_conditions(frame, kinds, links):
 
 def _routine_inputs(sources, catalogue, labels):
     objects_by_label, sensors_by_label = defaultdict(set), defaultdict(set)
-    for session, frame, (meters, weights, pirs) in sources:
+    for session, frame, (meters, weights, pirs, contacts) in sources:
         plan = next(training_routine_plans([session]), None)
         if plan is None:
             continue
         coverage = (frame.get("pir_context") or {}).get("covered_objects", {})
         for period in plan["periods"]:
             activities = labels.intersection(period.get("labels") or ())
-            if not activities or period["mode"] not in {"use", "start_cycle"}:
+            if not activities or period["mode"] not in {"use", "start_cycle", "handle"}:
                 continue
             for obj in frame["devices"]:
                 if not matches_routine_object(period, obj, catalogue):
                     continue
                 name = obj["name"]
-                sensors = set(meters.get(name, ()))
-                if not sensors or is_fixture(obj) or period.get("require_presence") is True:
+                # A handled object is not switched on: its linked contact and the person's
+                # presence there are the routine's inputs, not its meter.
+                handled = period["mode"] == "handle"
+                sensors = set(contacts.get(name, ()) if handled else meters.get(name, ()))
+                if handled or not sensors or is_fixture(obj) or period.get("require_presence") is True:
                     places = _presence_places(frame, obj, period.get("presence_at"))
                     for place in places:
                         sensors.update(weights.get(place) or
@@ -95,6 +100,8 @@ def _routine_inputs(sources, catalogue, labels):
                                         and place in (coverage.get(pir) or ())))
                 if period["mode"] == "start_cycle":
                     name += " (cycle start)"
+                elif handled:
+                    name += " (handled)"
                 for label in activities:
                     objects_by_label[label].add(name)
                     sensors_by_label[label].update(sensors)

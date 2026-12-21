@@ -16,7 +16,7 @@ from app.io.safe_dialog import ask_open_file, ask_save_file
 from app.ui.status_text import fixed_status_box
 from app.ui.theme import apply_theme_tree
 from har import storage
-from har.catalogue import load_catalogue
+from har.catalogue import load_catalogue, with_later_built_ins
 from har.presence_policy import period_metered_requirement
 from har.routines import (
     DEFAULT_MODEL, SOURCE_RUN_COUNT, example_plan, generate_independent_days, generate_session,
@@ -318,6 +318,9 @@ class RoutineGeneratorWindow:
             action = period["mode"]
             if action == "start_cycle":
                 action += f" ({period['cycle_minutes']:g} min)"
+            elif action == "handle":
+                action += f" ({period['handle_action']}, not switched on, door open)" if "handle_action" in period \
+                    else " (not switched on, door open)"
             presence = {True: "Require presence", False: "Power only", None: "—"}[period_metered_requirement(period)]
             if period.get("require_device_on") is False:
                 presence = "Learned"
@@ -338,8 +341,10 @@ class RoutineGeneratorWindow:
             assumptions += "\nNew activities to register when examples are saved: " + ", ".join(new_names)
         self.preview_note.configure(state="normal")
         self.preview_note.delete("1.0", tk.END)
-        self.preview_note.insert("1.0", assumptions + "\nPIR, Weight, linked Smart Meter and synthetic Temperature observations are simulated; "
-                                 "positions jump between object centres. Review whether your sensors cover these objects.\n"
+        self.preview_note.insert("1.0", assumptions + "\nPIR, Weight, linked Smart Meter, object-linked Switch and synthetic "
+                                 "Temperature observations are simulated; positions jump between object centres. "
+                                 "A handle action does not switch the object on and opens its linked Switch. "
+                                 "Review whether your sensors cover these objects.\n"
                                  "New models also use the simulated clock. Times are flexible habits unless marked 'strict'; "
                                  "explicit limits apply only within their allowed hours. Set Start hour in Manual, "
                                  "or Start time in Compare houses.\n"
@@ -464,7 +469,11 @@ class RoutineGeneratorWindow:
                     except (OSError, ValueError, TypeError):
                         continue
                 if previous is not None:
-                    if previous["frames"] != session["frames"] or previous["catalogue"] != session["catalogue"]:
+                    # Compare as saved (JSON turns room vertex tuples into lists). Built-in categories
+                    # added after the previous recording (unused there) do not make it different; the
+                    # saved recording is reused unchanged.
+                    if (previous["frames"] != json.loads(json.dumps(session["frames"]))
+                            or with_later_built_ins(previous["catalogue"]) != with_later_built_ins(session["catalogue"])):
                         raise ValueError("This simulation was already saved with different labels or observations. "
                                          "Use a different routine/seed for an independent source run.")
                     session = previous

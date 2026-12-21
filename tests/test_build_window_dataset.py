@@ -263,6 +263,105 @@ class BuildWindowDatasetTests(unittest.TestCase):
                          ["dishwasher_Smart Meter", "washer_Smart Meter"])
         self.assertEqual(groups["room_groups"]["bathroom__Sensor_Weight"], ["shower_Weight", "wc_Weight"])
 
+    def test_door_open_after_a_cycle_tells_loading_from_unloading(self):
+        from scripts.run_har_experiments import masked_columns
+
+        devices = [{"name": "washer", "type": "Washing_Machine", "x": 50.0, "y": 50.0, "power": 500.0,
+                    "max_consumption": 500.0, "categories": ["Device_Cleaning"]},
+                   {"name": "oven", "type": "Oven", "x": 20.0, "y": 20.0, "power": 2000.0,
+                    "max_consumption": 2000.0, "categories": ["Device_Cooking"]}]
+        sensors = [{"name": "washer_meter", "type": "Smart Meter", "x": 0.0, "y": 0.0, "min_val": 0.0,
+                    "max_val": 5000.0, "associated_device": "washer", "categories": ["Sensor_Power"]},
+                   {"name": "washer_door", "type": "Switch", "x": 0.0, "y": 0.0, "min_val": 0.0, "max_val": 1.0,
+                    "associated_device": "washer", "categories": ["Sensor_Contact"]},
+                   # A meter without a linked contact has no run-since-door-closed memory.
+                   {"name": "oven_meter", "type": "Smart Meter", "x": 0.0, "y": 0.0, "min_val": 0.0,
+                    "max_val": 5000.0, "associated_device": "oven", "categories": ["Sensor_Power"]}]
+        # Two 30 s samples per 60 s window: (door, watts) per window.
+        plan = [(0, 0.0), (1, 0.0), (0, 0.0), (0, 500.0), (1, 0.0), (0, 0.0)]
+        samples = [sample for sample in plan for _ in range(2)] + [plan[-1]]
+        frames = [{"time_seconds": 30.0 * step, "clock_seconds": 30.0 * step, "labels": [],
+                   "rooms": [KITCHEN], "devices": devices, "sensors": sensors,
+                   "sensor_states": {"washer_meter": {"consumption": [watts]}, "washer_door": {"state": [door]},
+                                     "oven_meter": {"consumption": [0.0]}}}
+                  for step, (door, watts) in enumerate(samples)]
+        session = day("d1", "Home_D", home_a(), A_DAY)
+        session["frames"] = frames
+        self.write(session)
+        metadata = build(self.archive, self.output, houses=["Home_D"])
+        rows = self.rows()
+        prefix = "Device_Cleaning__Sensor_Power__door_open_after_cycle_"
+        values = [(rows[("Home_D", window)][f"{prefix}observed"], rows[("Home_D", window)][f"{prefix}fraction"])
+                  for window in range(6)]
+        # Closed: known and 0. Open before any observed closing: unknown. Loading after a closing: 0.
+        # Running with the door closed: 0. Open after the cycle (unloading): 1. Closed again: 0.
+        self.assertEqual(values, [("1", "0"), ("0", "0"), ("1", "0"), ("1", "0"), ("1", "1"), ("1", "0")])
+        self.assertTrue(all(rows[("Home_D", window)][f"{prefix}available"] == "1" for window in range(6)))
+        self.assertTrue(all(rows[("Home_D", window)]["Device_Cooking__Sensor_Power__door_open_after_cycle_available"]
+                            == "0" for window in range(6)))
+        raw = self.rows("windows_raw_ids.csv")
+        self.assertEqual([raw[("Home_D", window)]["washer_meter__door_open_after_cycle_fraction"] for window in range(6)],
+                         ["0", "0", "0", "0", "1", "0"])
+        self.assertNotIn("oven_meter__door_open_after_cycle_fraction", raw[("Home_D", 0)])
+        self.assertEqual(metadata["houses"]["Home_D"]["door_cycle_groups"],
+                         {"Device_Cleaning__Sensor_Power__door_open_after_cycle": ["washer_door", "washer_meter"]})
+        # The memory needs the meter, so removing meters (E4) removes it too.
+        self.assertTrue({f"{prefix}{key}" for key in ("available", "observed", "fraction")}
+                        <= set(masked_columns(metadata["feature_columns"], "power")))
+        self.assertIn("door_open_after_cycle_fraction", (self.output / "features.md").read_text(encoding="utf-8"))
+
+    def test_door_signal_uses_each_device_own_door_and_missing_readings_make_it_unknown(self):
+        devices = [{"name": name, "type": kind, "x": 50.0, "y": 50.0, "power": watts, "max_consumption": watts,
+                    "categories": ["Device_Cleaning"]}
+                   for name, kind, watts in (("washer", "Washing_Machine", 500.0), ("dish", "Dishwasher", 1800.0))]
+        sensors = [sensor for name in ("washer", "dish") for sensor in (
+            {"name": f"{name}_meter", "type": "Smart Meter", "x": 0.0, "y": 0.0, "min_val": 0.0, "max_val": 5000.0,
+             "associated_device": name, "categories": ["Sensor_Power"]},
+            {"name": f"{name}_door", "type": "Switch", "x": 0.0, "y": 0.0, "min_val": 0.0, "max_val": 1.0,
+             "associated_device": name, "categories": ["Sensor_Contact"]})]
+        # (washer door, washer watts, dishwasher door, dishwasher watts) per 60 s window; None is missing.
+        plan = [(0, 500.0, 1, 0.0), (0, 0.0, 0, 0.0), (0, 0.0, 1, 0.0),  # washer ran; dishwasher loaded
+                (1, 0.0, 0, 0.0),                                           # washer unloaded
+                (None, 0.0, 0, 0.0), (1, 0.0, 0, 0.0),                      # closing not observed, opened again
+                (0, 0.0, 0, 0.0), (0, None, 0, 0.0), (1, 0.0, 0, 0.0)]       # meter missing, then opened
+        samples = [sample for sample in plan for _ in range(2)] + [plan[-1]]
+
+        def reading(value, key="state"):
+            return {key: [] if value is None else [value]}
+
+        frames = [{"time_seconds": 30.0 * step, "clock_seconds": 30.0 * step, "labels": [],
+                   "rooms": [KITCHEN], "devices": devices, "sensors": sensors,
+                   "sensor_states": {"washer_door": reading(wd), "washer_meter": reading(ww, "consumption"),
+                                     "dish_door": reading(dd), "dish_meter": reading(dw, "consumption")}}
+                  for step, (wd, ww, dd, dw) in enumerate(samples)]
+        session = day("e1", "Home_E", home_a(), A_DAY)
+        session["frames"] = frames
+        self.write(session)
+        build(self.archive, self.output, houses=["Home_E"])
+        rows, raw = self.rows(), self.rows("windows_raw_ids.csv")
+        prefix = "Device_Cleaning__Sensor_Power__door_open_after_cycle_"
+        self.assertEqual([(rows[("Home_E", window)][f"{prefix}observed"], rows[("Home_E", window)][f"{prefix}fraction"])
+                          for window in range(9)],
+                         [("0", "0"), ("1", "0"), ("1", "0"), ("1", "1"), ("0", "0"), ("0", "0"),
+                          ("1", "0"), ("1", "0"), ("0", "0")])
+        self.assertEqual([(raw[("Home_E", window)]["washer_meter__door_open_after_cycle_observed"],
+                           raw[("Home_E", window)]["washer_meter__door_open_after_cycle_fraction"])
+                          for window in range(9)],
+                         [("1", "0"), ("1", "0"), ("1", "0"), ("1", "1"), ("0", "0"), ("0", "0"),
+                          ("1", "0"), ("1", "0"), ("0", "0")])
+        self.assertEqual(raw[("Home_E", 2)]["dish_meter__door_open_after_cycle_fraction"], "0")
+
+    def test_days_recorded_before_a_later_built_in_category_share_the_columns(self):
+        old = day("a2", "Home_A", home_a(), A_DAY, index=1)
+        del old["catalogue"]["device_categories"]["Device_Entrance"]
+        del old["catalogue"]["device_types"]["Front Door"]
+        self.write(old)
+        metadata = build(self.archive, self.output, houses=["Home_A"])
+        self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["a1", "a2"])
+        self.assertIn("Device_Entrance__Sensor_Contact__available", metadata["feature_columns"])
+        stored = json.loads((self.archive / "Home_A--idHomeA" / "a2.json").read_text(encoding="utf-8"))
+        self.assertNotIn("Device_Entrance", stored["catalogue"]["device_categories"])
+
     def test_only_the_latest_generation_of_each_house_is_used(self):
         newer = {"kind": "daily-routine", "seed": 9, "sample_seconds": 30, "plan": {"name": "Test routine"},
                  "independent_days": {"version": 2, "seed": 42, "day_index": 0, "count": 1, "day_seed": 9,
@@ -303,6 +402,26 @@ class BuildWindowDatasetTests(unittest.TestCase):
         self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["a-15s", "b1"])
         self.assertEqual([(item["house"], item["days"], item["settings"]["sample_seconds"])
                           for item in metadata["ignored_generations"]], [("Home_A", 2, 30)])
+
+    def test_a_renamed_routine_keeps_reused_days_in_the_generation(self):
+        # The generator reuses identical days under a renamed routine; the dataset must use them all.
+        routine = {"schema_version": 1, "name": "Weekday", "assumptions": [], "periods": [
+            {"start": "00:00", "end": "00:02", "labels": ["cooking"], "mode": "use", "category": "Device_Cooking"}]}
+        for session_id, index, name in (("r1", 0, "Weekday"), ("r2", 1, "Weekday"), ("r3", 2, "Renamed")):
+            session = day(session_id, "Home_R", home_a(), A_DAY, index=index)
+            session["generator"]["independent_days"]["original_plan"] = {
+                **routine, "name": name, "assumptions": [] if name == "Weekday" else ["Edited text."]}
+            self.write(session)
+        metadata = build(self.archive, self.output, houses=["Home_R"])
+        self.assertEqual(sorted(item["session_id"] for item in metadata["sessions"]), ["r1", "r2", "r3"])
+        self.assertEqual(metadata["ignored_generations"], [])
+        # A different timetable is still another generation.
+        changed = day("r4", "Home_R", home_a(), A_DAY, index=0, created_at="2026-12-17T10:00:00+00:00")
+        changed["generator"]["independent_days"]["original_plan"] = {
+            **routine, "periods": [{**routine["periods"][0], "end": "00:03"}]}
+        self.write(changed)
+        metadata = build(self.archive, self.root / "changed", houses=["Home_R"])
+        self.assertEqual([item["session_id"] for item in metadata["sessions"]], ["r4"])
 
     def test_features_file_describes_columns_and_sensors(self):
         build(self.archive, self.output)

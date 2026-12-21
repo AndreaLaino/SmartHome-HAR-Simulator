@@ -26,7 +26,15 @@ from har.temperature import THERMAL_SCHEMA_VERSION, ThermalSimulation
 from models import is_fixture
 
 
-MODES = ("use", "start_cycle", "outside", "idle", "unknown")
+MODES = ("use", "start_cycle", "handle", "outside", "idle", "unknown")
+# Modes that place the person at a selected object. "handle" means the person is
+# at the object without switching it on (for example loading a washing machine);
+# a Switch linked to that object reads open for the whole period.
+OBJECT_MODES = frozenset({"use", "start_cycle", "handle"})
+# Optional intention of a handle period at an appliance's contents. During one
+# simulated day each appliance remembers its contents: unknown at the start,
+# "loaded" after a load, "washed" after a cycle and "empty" after an unload.
+HANDLE_ACTIONS = ("load", "unload")
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 SOURCE_RUN_COUNT = 9
 CONTROL_SECONDS = 15 * 60
@@ -36,6 +44,41 @@ INDEPENDENT_DAY_DURATION_JITTER_MINUTES = 5
 
 class PresencePlanError(ValueError):
     """The planned presence observation is incompatible with the active house."""
+
+
+class CycleOverlapError(ValueError):
+    """An appliance would start a cycle, or be used or handled, while its cycle runs.
+
+    With several compatible appliances this can depend on random object
+    choices, so varied days retry it; an original plan is reported.
+    """
+
+
+def _appliance_cycles(periods):
+    """Running cycles as (start, stop, appliance) from (start, end, period, object) in seconds."""
+    cycles = []
+    for start, _end, period, obj in periods:
+        if period["mode"] == "start_cycle":
+            stop = start + period["cycle_minutes"] * 60
+            if any(other is obj and max(start, a) < min(stop, b) for a, b, other in cycles):
+                raise CycleOverlapError("The same appliance cannot start overlapping cycles.")
+            cycles.append((start, stop, obj))
+    # A second attended use must not stop/restart a still-running appliance cycle,
+    # and its door cannot be loaded or unloaded while the cycle runs.
+    for start, end, period, obj in periods:
+        if period["mode"] in {"use", "handle"} and not is_fixture(obj):
+            if any(other is obj and max(start, a) < min(end, b) for a, b, other in cycles):
+                action = "An attended use" if period["mode"] == "use" else "Handling"
+                raise CycleOverlapError(f"{action} overlaps a running cycle on the same appliance.")
+    return cycles
+
+
+class ContentConflictError(ValueError):
+    """No compatible appliance has contents that allow a load, cycle or unload.
+
+    With several compatible appliances this can depend on earlier random object
+    choices, so varied days retry it like an overlapping cycle.
+    """
 
 
 def _validated_plan_header(plan):
@@ -64,7 +107,7 @@ def validate_plan(plan, catalogue):
         if (not isinstance(period, dict)
                 or set(period) - {"start", "end", "labels", "mode", "category", "device_type",
                                   "cycle_minutes", "time_policy", "require_device_on", "require_presence",
-                                  "presence_sensor", "presence_at"}):
+                                  "presence_sensor", "presence_at", "handle_action"}):
             raise ValueError(f"Period {index}: invalid fields.")
         start, end = clock_seconds(period.get("start")), clock_seconds(period.get("end"), end=True)
         if not previous_end <= start < end:
@@ -86,11 +129,11 @@ def validate_plan(plan, catalogue):
         if period["mode"] == "idle" and period["labels"]:
             raise ValueError(f"Period {index}: idle cannot label a tracked activity; select an object with use.")
         category = period.get("category")
-        uses_object = period["mode"] in {"use", "start_cycle"}
+        uses_object = period["mode"] in OBJECT_MODES
         if uses_object:
             period["category"] = validate_categories([category], "device", catalogue)[0]
         elif category is not None:
-            raise ValueError(f"Period {index}: only use/start_cycle periods can select an object category.")
+            raise ValueError(f"Period {index}: only use/start_cycle/handle periods can select an object category.")
         preferred = period.get("device_type")
         if preferred is not None and (not isinstance(preferred, str) or not preferred.strip()):
             raise ValueError(f"Period {index}: invalid device_type.")
@@ -108,6 +151,11 @@ def validate_plan(plan, catalogue):
         period.setdefault("category", None)
         period.setdefault("device_type", None)
         period["cycle_minutes"] = duration
+        handle_action = period.get("handle_action")
+        if handle_action is None:
+            period.pop("handle_action", None)
+        elif period["mode"] != "handle" or handle_action not in HANDLE_ACTIONS:
+            raise ValueError(f"Period {index}: handle_action is load, unload or null, and only for handle.")
         period.setdefault("time_policy", "flexible")
         if period["time_policy"] not in ("flexible", "strict"):
             raise ValueError(f"Period {index}: time_policy must be flexible or strict.")
@@ -228,14 +276,44 @@ def _candidates(period, runtime, catalogue):
     return eligible
 
 
+# Contents that allow each action, the contents preferred when several appliances
+# qualify (the one just loaded starts, the one just washed is unloaded), and the
+# contents the action leaves.
+_CONTENT_RULES = {
+    "load": ({"unknown", "empty"}, "empty", "loaded"),
+    "start_cycle": ({"unknown", "loaded", "washed"}, "loaded", "washed"),
+    "unload": ({"unknown", "washed"}, "washed", "empty"),
+}
+_CONTENT_ERRORS = {
+    "load": "every compatible appliance is already loaded; unload it first",
+    "start_cycle": "every compatible appliance was emptied; load it before starting a cycle",
+    "unload": "no compatible appliance has finished a cycle since it was loaded",
+}
+
+
+def _content_allows(action, state, ready_at, start):
+    """Whether contents allow the action; an unload also needs the cycle to have ended."""
+    allowed, _preferred, _after = _CONTENT_RULES[action]
+    return state in allowed and not (action == "unload" and state == "washed" and ready_at > start)
+
+
+def _content_action(period):
+    return period["mode"] if period["mode"] == "start_cycle" else period.get("handle_action")
+
+
 def resolve_plan(plan, runtime, catalogue, *, seed=42):
-    """Bind intentions to this scene; labels never participate in object choice."""
+    """Bind intentions to this scene; labels never participate in object choice.
+
+    Each appliance's contents are remembered across the day (load, cycle,
+    unload), so a load, cycle or unload selects an appliance whose contents
+    allow it. Plans without load/unload never see an emptied appliance.
+    """
     plan = validate_plan(plan, catalogue)
     rng = random.Random(seed)
-    resolved = []
+    resolved, contents, ready_at = [], {}, {}
     for index, period in enumerate(plan["periods"], 1):
         obj = None
-        if period["mode"] in {"use", "start_cycle"}:
+        if period["mode"] in OBJECT_MODES:
             try:
                 choices = _candidates(period, runtime, catalogue)
             except PresencePlanError as error:
@@ -244,10 +322,32 @@ def resolve_plan(plan, runtime, catalogue, *, seed=42):
                 raise ValueError(f"Period {index}: no compatible {period['category']} object"
                                  + (f" of type {period['device_type']}" if period["device_type"] else "")
                                  + " in this house. Edit the plan or use unknown.")
+            action = _content_action(period)
+            if action is not None:
+                if action != "start_cycle":
+                    choices = [obj for obj in choices if not is_fixture(obj)]
+                    if not choices:
+                        raise ValueError(f"Period {index}: {action} needs an electrical appliance, not a fixture.")
+                start = clock_seconds(period["start"])
+                _allowed, preferred, after = _CONTENT_RULES[action]
+                choices = [obj for obj in choices if _content_allows(
+                    action, contents.get(obj.name, "unknown"), ready_at.get(obj.name, 0), start)]
+                if not choices:
+                    raise ContentConflictError(
+                        f"Period {index}: cannot {action.replace('_', ' ')}: {_CONTENT_ERRORS[action]}.")
+                choices = [obj for obj in choices if contents.get(obj.name) == preferred] or choices
             obj = rng.choice(choices)
+            if action is not None:
+                contents[obj.name] = after
+                if action == "start_cycle":
+                    ready_at[obj.name] = start + period["cycle_minutes"] * 60
             if _object_position(obj) is None:
                 raise ValueError(f"Period {index}: the selected object has no valid position.")
         resolved.append((period, obj))
+    # Check running cycles here too, so that an impossible original plan is
+    # reported before varied days could move its actions apart.
+    _appliance_cycles([(clock_seconds(period["start"]), clock_seconds(period["end"], end=True), period, obj)
+                       for period, obj in resolved if obj is not None])
     return plan, resolved
 
 
@@ -326,7 +426,7 @@ def _pir_control_positions(runtime):
 def _source_episodes(plan, rng, runtime, catalogue, *, metered_use=False, pir_positions=()):
     """Additional controlled intentions, independent of activity-name spelling."""
     actions = [(index, period) for index, period in enumerate(plan["periods"])
-               if period["mode"] in {"use", "start_cycle"}]
+               if period["mode"] in OBJECT_MODES]
     metered = metered_device_names(runtime)
     weighted = {sensor.associated_device for sensor in runtime.get("sensors", []) if sensor.type == "Weight"}
 
@@ -335,7 +435,7 @@ def _source_episodes(plan, rng, runtime, catalogue, *, metered_use=False, pir_po
         own = set(plan["periods"][index]["labels"] or ())
         names = set()
         for other, period in actions:
-            if other != index and period["mode"] == "use" and set(period["labels"] or ()) - own:
+            if other != index and period["mode"] in {"use", "handle"} and set(period["labels"] or ()) - own:
                 names.update(getattr(presence_place(period, obj, runtime), "name", None)
                              for obj in _candidates(period, runtime, catalogue))
         return names
@@ -472,9 +572,10 @@ def generate_source_sessions(plan, runtime, catalogue, *, seed=42, sample_second
                                        metered_use=metered_use,
                                        _temperature_warmup_seconds=CONTROL_SECONDS)
         except ValueError as error:
-            # Timing/device choices can conflict with a still-running cycle.
-            # Retry those variants, while reporting invalid original plans.
-            if attempt == 0 or "overlap" not in str(error):
+            # Timing/device choices can conflict with a still-running cycle or
+            # with appliance contents. Retry those variants, while reporting
+            # invalid original plans.
+            if attempt == 0 or ("overlap" not in str(error) and not isinstance(error, ContentConflictError)):
                 raise
             continue
         for frame in session["frames"]:
@@ -597,8 +698,9 @@ def generate_independent_days(plan, runtime, catalogue, *, days, seed=42, sample
             session = generate_session(varied, runtime, catalogue, seed=day_seed, sample_seconds=sample_seconds,
                                        metered_use=metered_use, _temperature_warmup_seconds=CONTROL_SECONDS)
         except ValueError as error:
-            # As for source runs, retry timings that overlap a running cycle.
-            if "overlap" not in str(error):
+            # As for source runs, retry timings or object choices that overlap a
+            # running cycle or conflict with appliance contents.
+            if "overlap" not in str(error) and not isinstance(error, ContentConflictError):
                 raise
             continue
         trace = hashlib.sha256(json.dumps(
@@ -692,18 +794,7 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
                  for period, obj in resolved if obj is not None}
     times = sorted(set(range(0, stop_seconds + 1, sample_seconds)) | {0, stop_seconds}
                    | {time for start, end, _, _ in periods for time in (start, end) if time <= stop_seconds})
-    cycles = []
-    for start, _end, period, obj in periods:
-        if period["mode"] == "start_cycle":
-            stop = start + period["cycle_minutes"] * 60
-            if any(other is obj and max(start, a) < min(stop, b) for a, b, other in cycles):
-                raise ValueError("The same appliance cannot start overlapping cycles.")
-            cycles.append((start, stop, obj))
-    # A second attended use must not stop/restart a still-running appliance cycle.
-    for start, end, period, obj in periods:
-        if period["mode"] == "use" and not is_fixture(obj):
-            if any(other is obj and max(start, a) < min(end, b) for a, b, other in cycles):
-                raise ValueError("An attended use overlaps a running cycle on the same appliance.")
+    cycles = _appliance_cycles(periods)
     times = sorted(set(times) | {stop for _start, stop, _obj in cycles if stop <= stop_seconds})
     frames = []
     devices = {obj.name: obj for obj in scene["devices"]}
@@ -737,8 +828,10 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
             background = "Device_FoodStorage" in categories_for(obj, "device", catalogue)
             obj.state = int(bool(cycle or attended or background))
             if obj.state:
-                start = cycle[0] if cycle else next((a for a, b, _p, item in periods
-                                                    if item is obj and a <= seconds < b), 0)
+                # Only an attended use restarts the load profile; handling a
+                # background appliance (opening a fridge) leaves it running.
+                start = cycle[0] if cycle else next((a for a, b, p, item in periods
+                                                    if item is obj and p["mode"] == "use" and a <= seconds < b), 0)
                 if obj.type in consumption_profiles:
                     watts = get_device_consumption(obj.name, obj.type, epoch + timedelta(seconds=seconds),
                                                    {obj.name: (epoch + timedelta(seconds=start), obj.type)},
@@ -764,6 +857,13 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
                     value = sensor.max_val if occupied else sensor.min_val
                     if target is not None and is_fixture(target):
                         target.state = int(bool(target.state) or occupied)
+            elif sensor.type == "Switch" and sensor.associated_device:
+                # The object's own contact opens only while the person handles it. Like
+                # appliance power, it is an object state, known also in unlabelled gaps.
+                # Unlinked Switches follow map doors, which are fixed here: missing.
+                handled = (period is not None and period["mode"] == "handle"
+                           and selected is not None and selected.name == sensor.associated_device)
+                value = sensor.max_val if handled else sensor.min_val
             elif sensor.type in {"Smart Meter", "Smartmeter"}:
                 value = power.get(sensor.associated_device)
             elif sensor.type == "Temperature":
@@ -786,7 +886,10 @@ def generate_session(plan, runtime, catalogue, *, seed=42, sample_seconds=60, pa
                       "plan": plan, "limits": ["Instant moves between object centres; fixed walls and doors.",
                                               "Predefined/rated appliance loads with seeded 2% variability.",
                                               "Food-storage devices run in the background; other unused devices are off.",
-                                              "Virtual PIR, Weight, linked Smart Meter and synthetic Temperature readings are generated.",
+                                              "Virtual PIR, Weight, linked Smart Meter, object-linked Switch and synthetic "
+                                              "Temperature readings are generated.",
+                                              "A Switch linked to an object is open only during handle periods at it, "
+                                              "closed at all other times.",
                                               "Temperature follows the local heating/cooling model without real-data replay.",
                                               "Unknown positions and unsupported readings remain missing."]},
     })

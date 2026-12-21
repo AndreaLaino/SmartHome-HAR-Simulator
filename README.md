@@ -171,6 +171,8 @@ negative examples. The saved routine preserves this option. New labels do not
 add simulated body movements or sensor capabilities. Gemini periods that are
 unsupported, unlabelled or invalid are omitted, with an explanation in the
 assumptions; their gaps remain unlabelled rather than negative training examples.
+A period that conflicts with appliance contents or with a running cycle is not
+omitted: the plan is reported and stays editable, in the editor as for Gemini.
 Valid explicit no-activity periods are preserved. If no supported labelled
 activity remains, model generation cannot proceed. Appliance power alone cannot
 establish that someone performed an activity.
@@ -208,6 +210,26 @@ that displayed time, including midnight rollover, separately from elapsed time.
 **Start Date** (`YYYY-MM-DD`, today by default) sets the simulated date and so the
 weekday used by routine consistency; Reset and later Manual sessions in the same
 run keep the entered date.
+A `handle` period places the person at an object without switching it on; a
+Switch linked to that object reads open for the whole period and closed at all
+other times, including unlabelled gaps, like appliance power (an unlinked Switch
+has no generated reading, because map doors are fixed). Use it to load or unload a washing machine or dishwasher, or for a short
+pass through the Front Door: `leaving_home` is a handle at the Front Door followed
+by `outside`, `entering_home` is `outside` followed by a handle at it. Handling an
+appliance while its cycle runs is rejected. For appliance contents set
+`handle_action` to `load` or `unload`: during each generated day every appliance
+remembers whether it is empty, loaded or washed (unknown at the start of the day).
+A load needs an empty or unknown appliance, a cycle cannot start on an emptied one,
+and an unload needs a cycle that has already ended; with several compatible
+appliances, the one just loaded starts and the one whose cycle has ended is
+unloaded. When independent days or training runs vary the timetable and object
+choices, a variant whose random choices conflict with the contents is retried,
+like one that overlaps a running cycle; an original plan that is impossible is
+reported before any day is generated. Handling a background appliance such as a
+fridge does not restart its load profile. This memory only keeps the routine
+consistent and is never a model input. Days recorded before `Device_Entrance`
+existed are still reused when more days are requested, and their saved files are
+not rewritten.
 The generator adds time-matched inactive examples. For metered appliances it
 includes presence near the switched-off appliance and, where a PIR can detect
 presence elsewhere, a powered appliance with the occupant elsewhere.
@@ -556,7 +578,24 @@ temperature appear only by room. Meter groups report availability, share of
 samples observed, share of the window with a device on, number of switch-ons,
 and mean and maximum power divided by the device's rated power; other groups
 report availability, observed share, share of the window with the sensor
-active and activations (temperature: scaled mean and change). A
+active and activations (temperature: scaled mean and change). In the object
+view, a device with both a meter and a linked contact (its door) also has
+`door_open_after_cycle_*` columns: the share of the window in which its door is
+open and it has run since that door was last closed. Loading and unloading give
+the same contact and presence readings; this signal, derived only from the meter
+and the contact over the day, tells them apart (0 while loading, 1 while
+unloading after a cycle). Each device uses only its own door, so a finished
+washing machine does not mark the dishwasher being loaded. The memory is unknown
+at the start of the day and after a missing door reading, since a closing may
+have been missed; a missing meter reading makes "not run yet" unknown. So the
+first loading of a generated day, before any observed closing, is unknown
+(`observed` 0), while an unloading after a cycle is known and 1. It is
+named under `Sensor_Power`, so the experiments without meters drop it too. The
+raw-ID table has the same signal per meter. The in-app learned HAR model does
+not use it yet. Days recorded before a later built-in category such as
+`Device_Entrance` existed get it in memory only, so older and newer days share
+the same columns. A routine renamed or with edited assumptions keeps its reused
+days in the same generation. A
 whole-house column gives the share of the window in which no presence
 sensor detects anyone (away, or in a room without presence sensors). Shares
 count every sample of the window; a sample without a reading is not on or
@@ -654,7 +693,9 @@ step, including the previous wall and its reference points.
 To add a device, choose **Scenario > Add devices** and click its map position.
 In the dialog, choose **Object kind**: **Electrical device** or
 **Non-electrical object**. The latter contains Bed, Sofa, Chair, Shower, Sink,
-and Toilet, with no wattage fields or electrical consumption cycles.
+Toilet and Front Door, with no wattage fields or electrical consumption cycles.
+Front Door (category `Device_Entrance`) marks the door between the house and the
+outside; place it beside the map's entrance door and link a Switch to it.
 Choose a **Category** to filter **Type**: for example,
 **Device_Cooking** offers Oven, Microwave, and Toaster. **All devices** shows
 the electrical list; **All objects** shows the non-electrical list. Objects
@@ -669,9 +710,17 @@ room when a room is available. Smart lights retain their built-in meter.
 For a linked Weight sensor, clicking near the object in Manual mode activates
 its simulated load; moving away releases it, even if the sensor marker was moved.
 This is a binary load observation, not a weight in kilograms or an activity label.
-**Add sensors** also allows an optional object link for Weight sensors.
+**Add sensors** also allows an optional object link for Weight and Switch sensors.
+An unlinked Switch within 50 px of a map door follows that door. A Switch linked
+to an object is that object's own contact (a washing machine or dishwasher door,
+the Front Door): it ignores map doors, and in Manual mode clicking its marker
+opens or closes it (a click on a map door, a device or a light switch toggles
+only that target). A weight mat
+or PIR in front of an appliance observes how
+long the person stays there; there is no duration rule, the model learns it from
+the windows.
 Undo/Redo treats creation of an object and its optional sensor as one edit.
-Older scenarios containing these six passive types in Devices are converted on
+Older scenarios containing these passive types in Devices are converted on
 load; new saves use a separate Fixtures section without power columns. HAR keeps
 their existing capability categories and records no electrical measurement for them.
 

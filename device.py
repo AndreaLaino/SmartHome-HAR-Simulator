@@ -166,7 +166,8 @@ class DeviceDialog(simpledialog.Dialog):
             self.lighting_control.grid_remove()
             self.lighting_control_hint.grid_remove()
         passive = self.object_kind.get() == "Non-electrical object" or self.device_type.get() in FIXTURE_TYPES
-        choices = ("Weight", "Temperature", "PIR") if passive else ("Smart Meter", "Weight", "Temperature", "PIR")
+        choices = (("Weight", "Switch", "Temperature", "PIR") if passive
+                   else ("Smart Meter", "Weight", "Switch", "Temperature", "PIR"))
         self.sensor_type.configure(values=choices)
         if self.sensor_type.get() not in choices:
             self.sensor_type.current(0)

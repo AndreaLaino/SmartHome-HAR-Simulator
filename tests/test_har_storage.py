@@ -423,9 +423,11 @@ class CategoryStorageTests(unittest.TestCase):
 
         upgraded = catalogue.load_catalogue()
 
+        # Later built-in categories (Device_Entrance) are added; customizations stay.
         self.assertEqual(upgraded["device_categories"], {
             "Device_Cooking": "Custom food preparation description.",
             "DeviceInstrument": "A custom category, not a built-in alias.",
+            "Device_Entrance": "Door between the house and the outside.",
         })
         self.assertEqual(upgraded["sensor_categories"], {
             "Sensor_Power": {"description": "House meter.", "measurement": "power", "unit": "kW"},
@@ -433,6 +435,7 @@ class CategoryStorageTests(unittest.TestCase):
         })
         self.assertEqual(upgraded["device_types"], {
             "Oven": ["Device_Cooking"], "Unclassified appliance": [], "Piano": ["DeviceInstrument"],
+            "Front Door": ["Device_Entrance"],
         })
         self.assertEqual(upgraded["sensor_types"], {
             "Smart Meter": ["Sensor_Power"], "Unclassified sensor": [], "Humidity": ["SensorHumidity"],
@@ -496,6 +499,25 @@ class CategoryStorageTests(unittest.TestCase):
         for values, kind in ((["cooking"], "device"), (["Device_Cooking"], "sensor"), ("Device_Cooking", "device")):
             with self.subTest(values=values, kind=kind), self.assertRaises(ValueError):
                 catalogue.validate_categories(values, kind, dictionary)
+
+    def test_frozen_dictionaries_without_later_built_ins_compare_equal_in_memory(self):
+        old = catalogue.default_catalogue()
+        del old["device_categories"]["Device_Entrance"]
+        del old["device_types"]["Front Door"]
+        frozen = json.loads(json.dumps(old))
+        self.assertEqual(catalogue.with_later_built_ins(old), catalogue.default_catalogue())
+        self.assertEqual(old, frozen)  # The recording's own dictionary is not modified.
+        old["device_types"]["Oven"] = ["Device_Cleaning"]
+        self.assertNotEqual(catalogue.with_later_built_ins(old), catalogue.default_catalogue())
+
+    def test_later_built_in_category_keeps_a_custom_definition_with_the_same_name(self):
+        dictionary = catalogue.default_catalogue()
+        dictionary["device_categories"]["Device_Entrance"] = "My own entrance meaning."
+        del dictionary["device_types"]["Front Door"]
+        storage.atomic_json(storage.ensure_data() / "catalogue.json", dictionary)
+        upgraded = catalogue.load_catalogue()
+        self.assertEqual(upgraded["device_categories"]["Device_Entrance"], "My own entrance meaning.")
+        self.assertEqual(upgraded["device_types"]["Front Door"], ["Device_Entrance"])
 
     def test_shared_dictionary_customization_round_trips(self):
         dictionary = catalogue.load_catalogue()
