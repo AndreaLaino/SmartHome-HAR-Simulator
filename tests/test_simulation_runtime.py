@@ -887,6 +887,50 @@ class ManualInteractionTests(unittest.TestCase):
                     self.assertEqual("oven" in self.state.active_cycles(), not blocked)
                     self.state = HouseState()
 
+    def test_switch_linked_to_an_object_toggles_on_click_and_ignores_map_doors(self):
+        door = Door(0, 0, 20, 0, "close")
+        washer = make_device("washer", "Washing_Machine", state=0, x=200)
+        linked = Sensor("washer_door", 40, 5, "Switch", 0, 1, 1, 0, associated_device="washer")
+        unlinked = Sensor("hall_door", 10, -5, "Switch", 0, 1, 1, 0)
+        runtime = sources(sensors=[linked, unlinked], devices=[washer], doors=[door])
+        with patch("builtins.print"):
+            # Opening the map door moves only the unlinked Switch.
+            self.click(10, 0, runtime)
+            self.assertEqual((door.state, unlinked.state, linked.state), ("open", 1, 0))
+            # Clicking the linked Switch opens, then closes, the appliance door; the map door stays as it is.
+            self.click(40, 5, runtime)
+            self.assertEqual((linked.state, door.state, washer.state), (1, "open", 0))
+            self.click(40, 5, runtime)
+        self.assertEqual(linked.state, 0)
+        self.assertEqual(self.state.sensor_states()["washer_door"]["state"], [1, 0])
+        self.assertEqual(self.state.sensor_states()["washer_door"]["type"], "Switch")
+
+    def test_a_click_on_a_map_door_never_also_toggles_a_nearby_object_contact(self):
+        door = Door(50, 0, 100, 0, "close")
+        linked = Sensor("washer_door", 75, 4, "Switch", 0, 1, 1, 0, associated_device="washer")
+        runtime = sources(sensors=[linked], doors=[door])
+        with patch("builtins.print"):
+            self.click(75, 0, runtime)
+            self.assertEqual((door.state, linked.state), ("open", 0))
+            self.click(75, 0, runtime)
+            self.assertEqual((door.state, linked.state), ("close", 0))
+            # Outside the Switch's 10 px marker nothing happens; inside it only the contact toggles.
+            self.click(82, 9, runtime)
+            self.assertEqual(linked.state, 0)
+            self.click(77, 7, runtime)
+        self.assertEqual((door.state, linked.state), ("close", 1))
+        self.assertEqual(self.state.sensor_states()["washer_door"]["state"], [1])
+
+    def test_a_click_on_a_device_never_also_toggles_an_overlapping_object_contact(self):
+        washer = make_device("washer", "Washing_Machine", state=0, x=20)
+        observer = make_sensor("observer", "PIR", state=0)
+        linked = Sensor("washer_door", 22, 2, "Switch", 0, 1, 1, 0, associated_device="washer")
+        runtime = sources(sensors=[observer, linked], devices=[washer])
+        with patch("builtins.print"):
+            self.click(20, 0, runtime)
+        self.assertEqual((washer.state, linked.state), (1, 0))
+        self.assertNotIn("washer_door", self.state.sensor_states())
+
     def test_clicking_door_synchronizes_switch_and_preserves_same_minute_edges(self):
         door = Door(0, 0, 20, 0, "close")
         switch = make_sensor("door", "Switch", x=10)

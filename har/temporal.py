@@ -95,7 +95,7 @@ def habit_context_labels(plan):
     constraints = strict_windows(plan["periods"])
     intentions = {}
     for period in plan["periods"]:
-        if (period.get("mode") not in {"use", "start_cycle"} or not period.get("labels")
+        if (period.get("mode") not in {"use", "start_cycle", "handle"} or not period.get("labels")
                 or any(label in constraints for label in period["labels"])):
             continue
         key = (period["mode"], period.get("category"), period.get("device_type"))

@@ -74,6 +74,10 @@ class GeometryTests(unittest.TestCase):
         associations = find_switch_sensors_by_doors([door], [switch, far_switch])
 
         self.assertEqual(associations[0][1], [switch])
+        # A Switch linked to an object is that object's contact, not the map door's.
+        switch.associated_device = "washer"
+        self.assertEqual(find_switch_sensors_by_doors([door], [switch, far_switch]), [])
+        switch.associated_device = None
 
         sensor = make_sensor("temp", "Temperature", 0, 0)
         near_device = Device("near", 10, 0, "Oven", 100, 1, 0, 100)

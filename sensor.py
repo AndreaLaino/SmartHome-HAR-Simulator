@@ -522,7 +522,8 @@ def create_associated_sensor(obj, sensor_type, existing_sensors, rooms=(), *, ob
     """Create an ordinary external sensor at a nearby free logical position."""
     from room_recognition import point_in_polygon
 
-    allowed = ("Weight", "Temperature", "PIR") if is_fixture(obj) else ("Smart Meter", "Weight", "Temperature", "PIR")
+    allowed = (("Weight", "Switch", "Temperature", "PIR") if is_fixture(obj)
+               else ("Smart Meter", "Weight", "Switch", "Temperature", "PIR"))
     if sensor_type not in allowed or obj.type == "Smart Light":
         raise ValueError("This sensor type cannot be added to this object.")
     room = next((room for room in rooms if point_in_polygon(obj.x, obj.y, room.polygon)), None)
@@ -2404,7 +2405,8 @@ class SensorDialog(simpledialog.Dialog):
         self.on_sensor_type_selected(None)
 
         return self.sensor_name
-    # Weight links are optional; a Smart Meter needs an electrical device.
+    # Weight and Switch links are optional; a Smart Meter needs an electrical device.
+    # An unlinked Switch follows the nearest map door; a linked one is the object's own contact.
     def on_sensor_type_selected(self, event):
         type = self.sensor_type.get()
 
@@ -2415,7 +2417,7 @@ class SensorDialog(simpledialog.Dialog):
             self.associated_device_label.grid_remove()
             self.associated_device_combobox.grid_remove()
 
-        elif type in ("Smart Meter", "Weight"):
+        elif type in ("Smart Meter", "Weight", "Switch"):
             self.direction_label.grid_remove()
             self.direction_entry.grid_remove()
 
@@ -2485,7 +2487,7 @@ class SensorDialog(simpledialog.Dialog):
             params["direction"] = direction
 
         associated_device = None
-        if type in ("Smart Meter", "Weight"):
+        if type in ("Smart Meter", "Weight", "Switch"):
             selected = self.associated_device_combobox.get()
             associated_device = None if selected == "None" else selected
 

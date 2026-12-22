@@ -4,7 +4,7 @@ from typing import Optional, List
 from dataclasses import dataclass, field
 
 
-FIXTURE_TYPES = ("Bed", "Sofa", "Chair", "Shower", "Sink", "Toilet")
+FIXTURE_TYPES = ("Bed", "Sofa", "Chair", "Shower", "Sink", "Toilet", "Front Door")
 
 
 def is_fixture(obj) -> bool:
@@ -16,7 +16,7 @@ def is_fixture(obj) -> bool:
 
 @dataclass
 class Fixture:
-    """Furniture or sanitary fixture, with no electrical measurements."""
+    """Furniture, sanitary fixture or entrance door, with no electrical measurements."""
     name: str
     x: int
     y: int
@@ -46,7 +46,7 @@ class Sensor:
     state: float
     direction: Optional[int] = None  # for PIR/directional sensors
     consumption: Optional[float] = None  # for Smart Meter
-    associated_device: Optional[str] = None  # device linked to this sensor
+    associated_device: Optional[str] = None  # object linked to this sensor (a linked Switch ignores map doors)
     integrated: bool = False  # Runtime meter owned by a smart light
     categories: Optional[List[str]] = None  # None: shared type defaults; []: deliberately unclassified
 

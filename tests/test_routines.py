@@ -428,6 +428,214 @@ class RoutineTests(unittest.TestCase):
                 generate_session(plan(), scene(), self.catalogue, **options)
 
 
+def door_scene(second_cleaner=False):
+    """Washing machine with meter, door contact and floor mat; front door with contact; one unlinked Switch."""
+    devices = [Device("washer", 100, 0, "Washing_Machine", 500, 0, 0, 500), Fixture("entrance", 300, 0, "Front Door")]
+    sensors = [Sensor("pir", 0, 0, "PIR", 0, 1, 1, 0, direction=0),
+               Sensor("washer-meter", 100, 0, "Smart Meter", 0, 2500, 1, 0, associated_device="washer"),
+               Sensor("washer-door", 110, 0, "Switch", 0, 1, 1, 0, associated_device="washer"),
+               Sensor("washer-mat", 100, 10, "Weight", 0, 1, 1, 0, associated_device="washer"),
+               Sensor("entrance-door", 300, 10, "Switch", 0, 1, 1, 0, associated_device="entrance"),
+               Sensor("hall-door", 500, 0, "Switch", 0, 1, 1, 0)]
+    if second_cleaner:
+        devices.append(Device("dishwasher", 200, 0, "Dishwasher", 1800, 0, 0, 1800))
+        sensors.append(Sensor("dish-meter", 200, 0, "Smart Meter", 0, 2500, 1, 0, associated_device="dishwasher"))
+    return {"devices": devices, "sensors": sensors, "walls": [], "doors": [], "rooms": [],
+            "har_config": {"house_id": "door-house", "house_label": "Door house", "model_id": None}}
+
+
+def laundry_day():
+    return {"schema_version": 1, "name": "Laundry", "assumptions": [], "periods": [
+        {"start": "07:00", "end": "07:05", "labels": ["loading_laundry"], "mode": "handle",
+         "category": "Device_Cleaning", "handle_action": "load"},
+        {"start": "07:05", "end": "07:10", "labels": [], "mode": "start_cycle", "category": "Device_Cleaning",
+         "cycle_minutes": 60},
+        {"start": "08:00", "end": "08:05", "labels": ["leaving_home"], "mode": "handle",
+         "category": "Device_Entrance"},
+        {"start": "08:05", "end": "09:00", "labels": [], "mode": "outside"},
+        {"start": "09:00", "end": "09:05", "labels": ["entering_home"], "mode": "handle",
+         "category": "Device_Entrance"},
+        {"start": "09:10", "end": "09:15", "labels": ["unloading_laundry"], "mode": "handle",
+         "category": "Device_Cleaning", "handle_action": "unload"},
+    ]}
+
+
+class HandleAndContactTests(unittest.TestCase):
+    def setUp(self):
+        self.catalogue = default_catalogue()
+
+    @staticmethod
+    def reading(frame, name, key="state"):
+        values = frame["sensor_states"][name][key]
+        return values[0] if values else None
+
+    def test_handle_keeps_the_appliance_off_and_opens_only_its_linked_switch(self):
+        session = generate_session(laundry_day(), door_scene(), self.catalogue)
+        loading, running, leaving = at(session, "07:02"), at(session, "07:30"), at(session, "08:02")
+        away, unloading = at(session, "08:30"), at(session, "09:12")
+        self.assertEqual((self.reading(loading, "washer-door"), self.reading(loading, "washer-meter", "consumption"),
+                          self.reading(loading, "washer-mat"), self.reading(loading, "entrance-door")),
+                         (1.0, 0.0, 1.0, 0.0))
+        self.assertEqual(loading["labels"], ["loading_laundry"])
+        starting = at(session, "07:07")
+        self.assertEqual(self.reading(starting, "washer-door"), 0.0)
+        self.assertGreater(self.reading(starting, "washer-meter", "consumption"), 0)
+        # In an unlabelled gap nobody handles the door: like appliance power, it is known (closed).
+        self.assertEqual(self.reading(running, "washer-door"), 0.0)
+        self.assertIsNone(self.reading(running, "washer-mat"))
+        self.assertGreater(self.reading(running, "washer-meter", "consumption"), 0)
+        self.assertEqual((self.reading(leaving, "entrance-door"), self.reading(leaving, "washer-door")), (1.0, 0.0))
+        self.assertEqual(leaving["labels"], ["leaving_home"])
+        # Outside, linked contacts are known to be closed; an unlinked Switch follows fixed map doors: missing.
+        self.assertEqual((self.reading(away, "entrance-door"), self.reading(away, "washer-door")), (0.0, 0.0))
+        self.assertTrue(all(self.reading(frame, "hall-door") is None for frame in session["frames"]))
+        self.assertEqual((self.reading(unloading, "washer-door"),
+                          self.reading(unloading, "washer-meter", "consumption")), (1.0, 0.0))
+        self.assertEqual(unloading["labels"], ["unloading_laundry"])
+        entrance = next(item for item in loading["devices"] if item["name"] == "entrance")
+        self.assertEqual(entrance["categories"], ["Device_Entrance"])
+
+    def test_handling_a_running_appliance_is_an_overlap(self):
+        day = laundry_day()
+        day["periods"][-1].update(start="07:30", end="07:35")
+        del day["periods"][-1]["handle_action"]
+        day["periods"] = [day["periods"][0], day["periods"][1], day["periods"][-1]]
+        with self.assertRaisesRegex(ValueError, "Handling overlaps a running cycle"):
+            generate_session(day, door_scene(), self.catalogue)
+
+    def test_appliance_contents_are_remembered_during_the_day(self):
+        load, cycle, unload = (deepcopy(laundry_day()["periods"][index]) for index in (0, 1, 5))
+        unload.update(start="09:10", end="09:15")
+
+        def periods(*items):
+            return {"schema_version": 1, "name": "Contents", "periods": list(items)}
+
+        resolve_plan(periods(load, cycle, unload), door_scene(), self.catalogue)
+        # Unloading needs a finished cycle; loading needs an empty or unknown appliance.
+        with self.assertRaisesRegex(ValueError, "cannot unload"):
+            resolve_plan(periods(load, {**unload, "start": "07:20", "end": "07:25"}), door_scene(), self.catalogue)
+        with self.assertRaisesRegex(ValueError, "cannot load"):
+            resolve_plan(periods(load, {**load, "start": "07:20", "end": "07:25"}), door_scene(), self.catalogue)
+        with self.assertRaisesRegex(ValueError, "cannot start cycle"):
+            resolve_plan(periods(load, cycle, unload, {**cycle, "start": "10:00", "end": "10:05"}),
+                         door_scene(), self.catalogue)
+        # The contents at the start of the day are unknown: a first unload is allowed.
+        resolve_plan(periods(unload), door_scene(), self.catalogue)
+        # Load/unload are for appliance contents, not fixtures, and only for handle.
+        with self.assertRaisesRegex(ValueError, "electrical appliance"):
+            resolve_plan(periods({**load, "category": "Device_Entrance"}), door_scene(), self.catalogue)
+        with self.assertRaisesRegex(ValueError, "handle_action"):
+            validate_plan(periods({**cycle, "handle_action": "load"}), self.catalogue)
+        # With two compatible machines, the loaded one starts and the washed one is unloaded.
+        for seed in range(12):
+            _plan, resolved = resolve_plan(periods(load, cycle, unload), door_scene(True), self.catalogue, seed=seed)
+            self.assertEqual(len({obj.name for _period, obj in resolved}), 1, seed)
+
+    def test_unload_selects_an_appliance_whose_cycle_has_ended(self):
+        load, cycle, unload = (deepcopy(laundry_day()["periods"][index]) for index in (0, 1, 5))
+        periods = [{**load, "device_type": "Washing_Machine"}, {**cycle, "device_type": "Washing_Machine"},
+                   {**load, "start": "08:50", "end": "08:55", "device_type": "Dishwasher"},
+                   {**cycle, "start": "09:00", "end": "09:05", "device_type": "Dishwasher"}, unload]
+        value = {"schema_version": 1, "name": "Two cycles", "periods": periods}
+        for seed in range(12):
+            _plan, resolved = resolve_plan(value, door_scene(True), self.catalogue, seed=seed)
+            self.assertEqual(resolved[-1][1].name, "washer", seed)  # The dishwasher still runs at 09:10.
+            generate_session(value, door_scene(True), self.catalogue, seed=seed, sample_seconds=300)
+        # With one machine, unloading while its cycle runs finds no appliance to unload.
+        early = {**value, "periods": [load, cycle, {**unload, "start": "07:30", "end": "07:35"}]}
+        with self.assertRaisesRegex(ValueError, "cannot unload"):
+            resolve_plan(early, door_scene(), self.catalogue)
+
+    def test_impossible_original_plans_are_reported_and_stay_editable(self):
+        from har.routine_llm import prepare_routine_plan
+        from har.routines import ContentConflictError, CycleOverlapError
+
+        load, cycle, unload = (deepcopy(laundry_day()["periods"][index]) for index in (0, 1, 5))
+        early = {"schema_version": 1, "name": "Early unload", "periods": [
+            load, cycle, {**unload, "start": "07:55", "end": "08:00"}]}
+        handled = deepcopy(early)
+        del handled["periods"][-1]["handle_action"]
+        # The editor's preparation reports the impossible period instead of silently dropping it.
+        with self.assertRaises(ContentConflictError):
+            prepare_routine_plan(early, door_scene(), self.catalogue)
+        with self.assertRaisesRegex(CycleOverlapError, "Handling overlaps"):
+            prepare_routine_plan(handled, door_scene(), self.catalogue)
+        # Varied independent days must not move the original impossible handle out of the cycle.
+        for value, error in ((early, ContentConflictError), (handled, CycleOverlapError)):
+            with self.assertRaises(error):
+                list(generate_independent_days(value, door_scene(), self.catalogue, days=2, sample_seconds=300))
+            with self.assertRaises(error):
+                next(generate_source_sessions(value, door_scene(), self.catalogue, sample_seconds=300))
+
+    def test_varied_days_retry_contents_that_depend_on_a_random_object_choice(self):
+        load = deepcopy(laundry_day()["periods"][0])
+        value = {"schema_version": 1, "name": "Two loads", "periods": [
+            load, {**load, "start": "07:10", "end": "07:15", "device_type": "Dishwasher"}]}
+        resolve_plan(value, door_scene(True), self.catalogue, seed=42)  # Valid preview for this seed.
+        days = list(generate_independent_days(value, door_scene(True), self.catalogue, days=4, seed=42,
+                                              sample_seconds=300))
+        self.assertEqual(len(days), 4)
+        sessions = list(generate_source_sessions(value, door_scene(True), self.catalogue, seed=42,
+                                                 sample_seconds=300))
+        self.assertEqual(len(sessions), SOURCE_RUN_COUNT)
+
+    def test_handling_a_background_appliance_does_not_restart_its_load_profile(self):
+        runtime = door_scene()
+        runtime["devices"].append(Device("fridge", 200, 0, "Fridge", 150, 0, 50, 150))
+        runtime["sensors"].append(Sensor("fridge-meter", 200, 0, "Smart Meter", 0, 500, 1, 0,
+                                         associated_device="fridge"))
+        quiet = {"schema_version": 1, "name": "Night", "periods": [
+            {"start": "01:00", "end": "01:05", "labels": [], "mode": "outside"}]}
+        opened = {"schema_version": 1, "name": "Night", "periods": [
+            {"start": "01:00", "end": "01:05", "labels": [], "mode": "outside"},
+            {"start": "02:00", "end": "02:05", "labels": ["getting_food"], "mode": "handle",
+             "category": "Device_FoodStorage"}]}
+        watts = [self.reading(at(generate_session(value, runtime, self.catalogue, seed=7), "02:02"),
+                              "fridge-meter", "consumption") for value in (quiet, opened)]
+        self.assertEqual(watts[0], watts[1])
+
+    def test_plans_without_load_or_unload_resolve_as_before(self):
+        cycle = deepcopy(laundry_day()["periods"][1])
+        value = {"schema_version": 1, "name": "Cycles", "periods": [
+            cycle, {**cycle, "start": "12:00", "end": "12:05"}, {**cycle, "start": "18:00", "end": "18:05"}]}
+        validated = validate_plan(value, self.catalogue)
+        self.assertTrue(all("handle_action" not in period for period in validated["periods"]))
+        for seed in range(6):
+            _plan, resolved = resolve_plan(value, door_scene(True), self.catalogue, seed=seed)
+            rng = __import__("random").Random(seed)
+            names = ["washer", "dishwasher"]
+            self.assertEqual([obj.name for _period, obj in resolved], [rng.choice(names) for _ in range(3)])
+
+    def test_sensor_requirements_list_the_handled_object_contact_and_mat_not_its_meter(self):
+        from har.sensor_requirements import _linked_sensors, _routine_inputs
+
+        session = generate_session(laundry_day(), door_scene(), self.catalogue, sample_seconds=300)
+        frame = session["frames"][0]
+        objects, sensors = _routine_inputs([(session, frame, _linked_sensors(frame, self.catalogue))], self.catalogue,
+                                           {"loading_laundry", "leaving_home"})
+        self.assertEqual(objects, {"loading_laundry": {"washer (handled)"}, "leaving_home": {"entrance (handled)"}})
+        self.assertEqual(sensors["loading_laundry"], {"washer-door", "washer-mat"})
+        self.assertEqual(sensors["leaving_home"], {"entrance-door"})
+
+    def test_gemini_schema_and_context_describe_handle_load_unload_and_contacts(self):
+        from har.routine_llm import _planning_objects, response_schema
+
+        period = response_schema(self.catalogue)["properties"]["periods"]["items"]
+        self.assertIn("handle", period["properties"]["mode"]["enum"])
+        self.assertEqual(period["properties"]["handle_action"]["type"], ["string", "null"])
+        self.assertIn("handle_action", period["required"])
+        objects, _references = _planning_objects(door_scene(), self.catalogue)
+        contacts = {entry["type"]: entry["contact_sensor"] for entry in objects}
+        self.assertEqual(contacts, {"Washing_Machine": True, "Front Door": True})
+
+    def test_source_batch_includes_isolated_handle_actions(self):
+        session = next(generate_source_sessions(laundry_day(), door_scene(), self.catalogue, sample_seconds=300))
+        episodes = session["generator"]["source_batch"]["supplementary_episodes"]
+        handled = [episode for episode in episodes if episode["kind"] == "isolated-action"
+                   and episode["plan"]["periods"][0]["mode"] == "handle"]
+        self.assertEqual(len(handled), 4)
+
+
 class SourceCycleRobustnessTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -875,7 +1083,7 @@ class GeminiRoutineTests(unittest.TestCase):
             context = kwargs["json"]["contents"][0]["parts"][0]["text"]
             objects = json.loads(context)["available_objects"]
             self.assertEqual(objects, [{"type": "TV", "categories": ["Device_Entertainment"],
-                                        "metered_power": True, "presence_pir": "PIR_1"}])
+                                        "metered_power": True, "contact_sensor": False, "presence_pir": "PIR_1"}])
             for name in ("private-tv", "private-meter", "pir-a", "pir-b"):
                 self.assertNotIn(name, context)
             plan = {"schema_version": 1, "name": "Evening TV", "periods": [{

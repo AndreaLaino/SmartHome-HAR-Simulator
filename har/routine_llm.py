@@ -11,7 +11,8 @@ from har.temporal import TimeConstraintError
 from models import is_fixture
 
 from har.routines import (
-    DEFAULT_MODEL, MODES, PresencePlanError, _validated_plan_header, available_objects,
+    DEFAULT_MODEL, MODES, ContentConflictError, CycleOverlapError, PresencePlanError, _validated_plan_header,
+    available_objects,
     metered_device_names, pir_at_object, resolve_plan, validate_plan,
 )
 
@@ -37,7 +38,8 @@ def prepare_routine_plan(plan, runtime, catalogue):
                 raise ValueError("No simulated, labelled activity is available for this period.")
             checked, _ = resolve_plan({**prepared, "periods": prepared["periods"] + [single]},
                                       runtime, catalogue)
-        except (TimeConstraintError, PresencePlanError):
+        except (TimeConstraintError, PresencePlanError, ContentConflictError, CycleOverlapError):
+            # A plan that cannot be simulated stays editable instead of silently losing a period.
             raise
         except ValueError as error:
             details = (f"{period.get('start', '?')}-{period.get('end', '?')}, "
@@ -81,9 +83,9 @@ def response_schema(catalogue):
             "end": {"type": "string", "description": "HH:MM, at most 24:00, exclusive end"},
             "labels": {"type": ["array", "null"], "items": {"type": "string"},
                        "description": "null for unknown truth; [] for no tracked activity. "
-                                      "A tracked indoor activity requires use or start_cycle, never idle."},
+                                      "A tracked indoor activity requires use, start_cycle or handle, never idle."},
             "mode": {"type": "string", "enum": list(MODES),
-                     "description": "use/start_cycle for tracked indoor activities; idle only with "
+                     "description": "use/start_cycle/handle for tracked indoor activities; idle only with "
                                     "empty or null labels; unknown only with null labels."},
             "category": {"type": ["string", "null"],
                          "description": "Available object's category, or null. Known categories: "
@@ -92,6 +94,9 @@ def response_schema(catalogue):
             "cycle_minutes": {"type": "number",
                               "description": "0 except start_cycle; then a duration up to 1440 minutes, "
                                              "covering the person's interaction."},
+            "handle_action": {"type": ["string", "null"],
+                              "description": "load or unload for a handle period at an appliance's contents "
+                                             "(washing machine, dishwasher); null otherwise."},
             "time_policy": {"type": "string", "enum": ["flexible", "strict"],
                             "description": "Usually flexible. Strict only for an explicit ONLY time restriction."},
             "require_device_on": {"type": ["boolean", "null"],
@@ -171,12 +176,14 @@ def _planning_objects(runtime, catalogue):
     objects, references = [], {}
     metered = metered_device_names(runtime)
     weighted = {sensor.associated_device for sensor in runtime.get("sensors", []) if sensor.type == "Weight"}
+    contacted = {sensor.associated_device for sensor in runtime.get("sensors", []) if sensor.type == "Switch"}
     for obj, summary in zip(runtime.get("devices", []), available_objects(runtime, catalogue)):
         if not summary["categories"]:
             continue
         pir = pir_at_object(runtime, obj)
         reference = None if pir is None else references.setdefault(pir.name, f"PIR_{len(references) + 1}")
-        entry = {**summary, "metered_power": obj.name in metered, "presence_pir": reference}
+        entry = {**summary, "metered_power": obj.name in metered, "contact_sensor": obj.name in contacted,
+                 "presence_pir": reference}
         room = room_index(runtime.get("rooms", []), obj.x, obj.y)
         if room is not None:
             entry["room"] = f"Room_{room + 1}"
@@ -248,7 +255,7 @@ def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODE
         "Split overnight windows at midnight, preserving strict on BOTH parts. Explain strict limits in assumptions. "
         "Decide which appliance is used and explicitly whether its measured activation is necessary to recognize the activity. "
         "Set require_device_on=true only when recognizing this labelled use requires the selected appliance to be on. "
-        "Set it to false when its activation is incidental or optional. Use null for fixtures, start_cycle, and periods "
+        "Set it to false when its activation is incidental or optional. Use null for fixtures, start_cycle, handle, and periods "
         "without labelled metered appliance use. Follow the user's explicit choices. "
         "When require_device_on=true, set require_presence=true: during a use period the person is performing "
         "the activity, and a running appliance alone never shows what the person is doing. "
@@ -277,6 +284,15 @@ def suggest_plan(description, runtime, catalogue, *, api_key, model=DEFAULT_MODE
         "'start_cycle' means the person starts an electrical appliance, stays for this short interval, "
         "and the appliance then runs for cycle_minutes measured from start, even after the person leaves. "
         "Never label the whole unattended washing cycle as the person's laundry activity. "
+        "'handle' means the person stays at an object without switching it on, and the object's door is open "
+        "for the whole period: for example loading or unloading a washing machine or dishwasher, or going "
+        "through the Front Door. A contact_sensor on the object observes that door; without one, only the "
+        "person's presence there is observed. Never use handle while the same appliance is running a cycle: "
+        "unloading comes after the cycle ends. Set handle_action=load when the person puts laundry or dishes "
+        "into the appliance and handle_action=unload when the person takes them out; null for other handling. "
+        "The simulator remembers each appliance's contents during the day: load an empty appliance, start its "
+        "cycle, then unload it after the cycle ends. Leaving the house is a short handle at a Device_Entrance object "
+        "followed by outside; returning is outside followed by a short handle at it. "
         "'outside' means absent from the house; 'idle' or 'unknown' leave indoor position unknown. "
         "category and device_type are null for outside/idle/unknown. cycle_minutes is zero except start_cycle. "
         "Select only object categories/types actually available in the supplied house. "

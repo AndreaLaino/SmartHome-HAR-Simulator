@@ -502,6 +502,32 @@ def _handle_switch_interaction(house_state: HouseState, d_doors, s_sensors, stat
             )
 
 
+# Half side, in logical pixels, of a sensor's square marker (utils.draw_sensor).
+SENSOR_MARKER_HALF_SIZE = 5
+
+
+def _handle_linked_switch_interaction(house_state: HouseState, s_sensors, state_store, timestamp, click_pos):
+    """Toggle the contact of a Switch linked to an object (appliance door, front door).
+
+    Only a click inside the Switch's marker counts, and only the closest marker
+    is toggled. Unlinked Switches keep following map doors in
+    _handle_switch_interaction.
+    """
+    click_x, click_y = click_pos
+    hits = [sensor for sensor in s_sensors
+            if sensor.type == "Switch" and getattr(sensor, "associated_device", None)
+            and abs(click_x - sensor.x) <= SENSOR_MARKER_HALF_SIZE
+            and abs(click_y - sensor.y) <= SENSOR_MARKER_HALF_SIZE]
+    if not hits:
+        return
+    sensor = min(hits, key=lambda item: calculate_distance(click_x, click_y, item.x, item.y))
+    is_open = float(sensor.state or 0) > 0
+    _, sensor_state = SwitchSensorAdapter().update(house_state, sensor, "close" if is_open else "open", render=False)
+    sensor.state = float(sensor_state)
+    _record_binary_sensor_event(house_state, state_store, timestamp, sensor, "Switch", sensor_state,
+                                f"click_linked_switch:{sensor.associated_device}")
+
+
 def _handle_device_toggle_at_click(canvas, house_state: HouseState, timer_app_instance, runtime_sources: dict, click_pos, *, render=False):
     click_x, click_y = click_pos
     d_devices = runtime_sources["devices"]
@@ -588,12 +614,13 @@ def _run_interaction_flow(canvas, event, timer_app_instance, runtime_sources: di
     )
 
     switched_light = manual_light_at_switch(d_devices, *click_pos)
+    device_clicked = switched_light is not None
     if switched_light is not None:
         toggle_device_state(canvas, None, house_state, timer_app_instance, runtime_sources,
                             x=switched_light.x, y=switched_light.y, render=False,
                             reason="light_switch", target_device=switched_light)
     elif closest_sensor_pir or not s_sensors:
-        _handle_device_toggle_at_click(
+        device_clicked = _handle_device_toggle_at_click(
             canvas,
             house_state,
             timer_app_instance,
@@ -604,7 +631,7 @@ def _run_interaction_flow(canvas, event, timer_app_instance, runtime_sources: di
     else:
         closest_temperature_sensor = find_closest_sensor_without_intersection(click_pos, s_sensors, walls)
         if closest_temperature_sensor:
-            _handle_device_toggle_at_click(
+            device_clicked = _handle_device_toggle_at_click(
                 canvas,
                 house_state,
                 timer_app_instance,
@@ -614,8 +641,12 @@ def _run_interaction_flow(canvas, event, timer_app_instance, runtime_sources: di
             )
 
     _handle_weight_interaction(house_state, s_sensors, state_store, timestamp, click_pos, d_devices)
-    interaction_with_door(canvas, event, d_doors, render=False)
+    door_clicked = interaction_with_door(canvas, event, d_doors, render=False)
     _handle_switch_interaction(house_state, d_doors, s_sensors, state_store, timestamp)
+    if not (door_clicked or device_clicked):
+        # One click has one target: a map door, a device or a light switch takes precedence
+        # over an object contact whose marker overlaps it.
+        _handle_linked_switch_interaction(house_state, s_sensors, state_store, timestamp, click_pos)
     _apply_automatic_light_control(house_state, runtime_sources, timestamp)
     _sync_light_meter_readings(house_state, runtime_sources, timestamp, interaction_ctx["current_datetime"])
     _render_interaction_scene(canvas, d_devices, s_sensors, d_doors)
